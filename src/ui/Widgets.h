@@ -14,6 +14,10 @@
 #include "raylib.h"
 #include "ui/Theme.h"
 
+namespace pf {
+class AudioClip;
+}
+
 namespace pf::ui {
 
 enum class Align { Left = 0, Center = 1, Right = 2 };
@@ -97,7 +101,19 @@ bool textField(Rectangle r, std::string *value, const char *placeholder = nullpt
 bool textArea(Rectangle r, std::string *value, const char *placeholder = nullptr,
               int stableId = 0);
 bool colorField(Rectangle r, Color *value, int stableId = 0);
-bool curveEditor(Rectangle r, Param *curve, bool bipolar, double playhead01, int stableId = 0);
+// The authored curve is always normalized. `domainStartSeconds` and
+// `domainSpanSeconds` map it onto the project timeline for numeric display and
+// for the opaque waveform bed; a negative span plays the audio backwards.
+struct CurveEditorOptions {
+    bool bipolar = false;
+    double playhead01 = 0.0;
+    double domainStartSeconds = 0.0;
+    double domainSpanSeconds = 1.0;
+    const pf::AudioClip *audioClip = nullptr;
+    double audioStartSeconds = 0.0;
+    double audioSpanSeconds = 1.0;
+};
+bool curveEditor(Rectangle r, Param *curve, const CurveEditorOptions &options, int stableId = 0);
 void progressBar(Rectangle r, float fraction, const char *label = nullptr);
 
 // Scrolling region: the caller offsets its own y coordinates by *offset.
@@ -107,7 +123,7 @@ Rectangle scrollbarThumb(Rectangle track, float offset, float contentHeight, flo
 void scrollbar(Rectangle track, float *offset, float contentHeight, float viewHeight);
 bool scrollWheel(float *offset, float contentHeight, float viewHeight);
 
-// Deferred popups (dropdown lists, colour pickers) are drawn on top of
+// Deferred popups (dropdown lists, colour pickers, keyframe editors) are drawn on top of
 // everything when drawPopups() is called at the end of the frame.
 void drawPopups();
 bool popupOpen();

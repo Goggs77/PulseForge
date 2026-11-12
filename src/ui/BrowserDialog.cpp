@@ -799,6 +799,17 @@ void drawPreferencesDialog(UiState &state) {
                         "0 lets it run as fast as its work allows.",
                         10.5f, palette::withAlpha(t.textDim, 0.9f));
     cursor.y += ui::s(22.0f);
+    ui::drawTextClipped(Rectangle{cursor.x, cursor.y, ui::s(150.0f), row}, "Block state",
+                        12.0f, t.textDim);
+    if (ui::button(Rectangle{cursor.x + ui::s(150.0f), cursor.y, ui::s(170.0f), row},
+                   "Reset all state")) {
+        resetAllBlockState(state);
+    }
+    cursor.y += row + ui::s(2.0f);
+    ui::drawTextClipped(Rectangle{cursor.x, cursor.y, cursor.width, ui::s(16.0f)},
+        "Clear buffers, filters, counters and Trigger history without changing parameters.",
+        10.5f, palette::withAlpha(t.textDim, 0.9f));
+    cursor.y += ui::s(22.0f);
 
     // ---- project information and metadata --------------------------------
     Project &p = state.project;

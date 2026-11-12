@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -74,10 +75,15 @@ std::string searchOnPath(const std::string &executable) {
     return std::string();
 }
 
+std::string gFfmpegOverride;
+std::string gFfprobeOverride;
+bool gExecutableOverridesSet = false;
+
 }  // namespace
 
 std::string ffmpeg::ffmpegPath() {
     static std::string cached;
+    if (gExecutableOverridesSet) return gFfmpegOverride;
     if (!cached.empty()) return cached;
 #ifdef PF_FFMPEG_DEFAULT
     const std::string configured = PF_FFMPEG_DEFAULT;
@@ -99,6 +105,7 @@ std::string ffmpeg::ffmpegPath() {
 
 std::string ffmpeg::ffprobePath() {
     static std::string cached;
+    if (gExecutableOverridesSet) return gFfprobeOverride;
     if (!cached.empty()) return cached;
 #ifdef PF_FFPROBE_DEFAULT
     const std::string configured = PF_FFPROBE_DEFAULT;
@@ -116,6 +123,13 @@ std::string ffmpeg::ffprobePath() {
     }
     cached = "ffprobe";
     return cached;
+}
+
+void ffmpeg::setExecutablePathsForTesting(const std::string &ffmpegPath,
+                                          const std::string &ffprobePath) {
+    gExecutableOverridesSet = !ffmpegPath.empty() || !ffprobePath.empty();
+    gFfmpegOverride = ffmpegPath;
+    gFfprobeOverride = ffprobePath;
 }
 
 bool ffmpeg::available() {
@@ -244,28 +258,39 @@ bool ffmpeg::encodeAacInMemory(const float *samples, long long frameCount, int c
     return true;
 }
 
-bool ffmpeg::decodeAudioFloat(const std::string &path, int sampleRate, int *outChannels,
-                              std::vector<float> *outSamples, std::string *error) {
+bool ffmpeg::decodeAudioFloat(const std::string &path, int sampleRate, int channels,
+                              int *outChannels, std::vector<float> *outSamples, std::string *error,
+                              std::size_t maxDecodedBytes) {
     if (outSamples) outSamples->clear();
     if (!fileExists(path)) {
         if (error) *error = "audio file not found: " + path;
         return false;
     }
+    channels = importedAudioChannels(channels);
+    sampleRate = std::clamp(sampleRate, 8000, kMaxImportedAudioSampleRate);
     std::vector<std::string> arguments = {
         ffmpegPath(),       "-hide_banner", "-nostdin", "-loglevel", "error",
         "-i",               path,           "-vn",       "-f",        "f32le",
-        "-ac",              "2",            "-ar",       std::to_string(sampleRate),
+        "-ac",              std::to_string(channels), "-ar", std::to_string(sampleRate),
         "-"};
 
     ChildProcess process;
-    if (!process.start(arguments, error)) return false;
+    if (!process.start(arguments, error, maxDecodedBytes)) return false;
     // The child writes the PCM stream to stdout: capture it all, then wait.
     if (!process.wait(nullptr)) {
         if (error) *error = "ffmpeg failed to decode audio";
         return false;
     }
+    if (process.stdoutLimitExceeded()) {
+        if (error) {
+            *error = "decoded audio exceeds the " +
+                     std::to_string(maxDecodedBytes / (1024u * 1024u)) + " MB memory limit";
+        }
+        return false;
+    }
     const std::string pcm = process.stdoutText();
-    if (pcm.size() % (sizeof(float) * 2) != 0) {
+    const std::size_t frameBytes = sizeof(float) * static_cast<std::size_t>(channels);
+    if (pcm.size() % frameBytes != 0) {
         if (error) *error = "ffmpeg returned a truncated PCM stream";
         return false;
     }
@@ -273,12 +298,15 @@ bool ffmpeg::decodeAudioFloat(const std::string &path, int sampleRate, int *outC
         outSamples->resize(pcm.size() / sizeof(float));
         std::memcpy(outSamples->data(), pcm.data(), pcm.size());
     }
-    if (outChannels) *outChannels = 2;
+    if (outChannels) *outChannels = channels;
     return true;
 }
 
 MediaInfo ffmpeg::probe(const std::string &path) {
     MediaInfo info;
+    std::error_code sizeError;
+    const auto fileSize = std::filesystem::file_size(path, sizeError);
+    if (!sizeError) info.fileSize = static_cast<long long>(fileSize);
     std::vector<std::string> arguments = {
         ffprobePath(), "-hide_banner", "-v", "error", "-print_format", "json", "-show_format",
         "-show_streams", path};
@@ -406,7 +434,8 @@ ChildProcess::~ChildProcess() {
 #endif
 }
 
-bool ChildProcess::start(const std::vector<std::string> &arguments, std::string *error) {
+bool ChildProcess::start(const std::vector<std::string> &arguments, std::string *error,
+                         std::size_t maxStdoutBytes) {
     if (arguments.empty()) {
         if (error) *error = "empty command";
         return false;
@@ -482,6 +511,7 @@ bool ChildProcess::start(const std::vector<std::string> &arguments, std::string 
     running_ = true;
     stderrText_.clear();
     stdoutText_.clear();
+    stdoutLimitExceeded_ = false;
 
     reader_ = std::thread([this]() {
         char buffer[4096];
@@ -494,13 +524,21 @@ bool ChildProcess::start(const std::vector<std::string> &arguments, std::string 
             }
         }
     });
-    stdoutReader_ = std::thread([this]() {
+    stdoutReader_ = std::thread([this, maxStdoutBytes]() {
         char buffer[65536];
         DWORD read = 0;
         while (ReadFile(static_cast<HANDLE>(stdoutRead_), buffer, sizeof(buffer), &read, nullptr) &&
                read > 0) {
             std::lock_guard<std::mutex> lock(textMutex_);
-            stdoutText_.append(buffer, read);
+            if (maxStdoutBytes == 0) {
+                stdoutText_.append(buffer, read);
+                continue;
+            }
+            const std::size_t available =
+                stdoutText_.size() < maxStdoutBytes ? maxStdoutBytes - stdoutText_.size() : 0;
+            const std::size_t accepted = std::min<std::size_t>(available, read);
+            if (accepted > 0) stdoutText_.append(buffer, accepted);
+            if (accepted < read) stdoutLimitExceeded_ = true;
         }
     });
     return true;
@@ -577,6 +615,11 @@ std::string ChildProcess::stdoutText() const {
 std::string ChildProcess::stderrText() const {
     std::lock_guard<std::mutex> lock(textMutex_);
     return stderrText_;
+}
+
+bool ChildProcess::stdoutLimitExceeded() const {
+    std::lock_guard<std::mutex> lock(textMutex_);
+    return stdoutLimitExceeded_;
 }
 
 }  // namespace pf

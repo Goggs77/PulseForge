@@ -26,6 +26,11 @@ public:
     int nextId = 1;
     std::string lastError;
     std::uint64_t evaluationSerial = 0;
+    // Diagnostics for regression logs and profiling. Runtime only.
+    int lastAudioRateRegions = 0;
+    int lastAudioRateRegionsEvaluated = 0;
+    long long lastAudioRateSamples = 0;
+    double lastAudioRateMs = 0.0;
 
     void clear();
 
@@ -41,6 +46,9 @@ public:
     void disconnectInput(int toNode, int toPort);
     void removeLinksTouching(int nodeId);
     const Link *findInputLink(int toNode, int toPort) const;
+    // Rebuilds a node's incoming link indices after a dynamic port schema change
+    // by matching the previous port names. Links to removed inputs are dropped.
+    void remapInputLinks(int toNode, const std::vector<std::string> &previousPortNames);
 
     // Topological order of enabled nodes; empty when the graph has a cycle.
     bool topologicalOrder(std::vector<int> &order, std::string *error = nullptr) const;

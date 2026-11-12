@@ -8,6 +8,8 @@
 #include <thread>
 #include <vector>
 
+#include "core/MediaMetadata.h"
+
 namespace pf {
 
 struct MediaInfo {
@@ -30,12 +32,18 @@ namespace ffmpeg {
 
 std::string ffmpegPath();
 std::string ffprobePath();
+// Regression-test injection for process-level failures. Empty strings restore
+// normal configured/PATH resolution.
+void setExecutablePathsForTesting(const std::string &ffmpegPath,
+                                  const std::string &ffprobePath);
 bool available();
 
 // Decodes any file ffmpeg understands into interleaved 32-bit float samples.
-// channels is clamped to 1..2 and the stream is resampled to `sampleRate`.
-bool decodeAudioFloat(const std::string &path, int sampleRate, int *outChannels,
-                      std::vector<float> *outSamples, std::string *error);
+// `channels` is clamped to 1..8 and the stream is resampled to `sampleRate`.
+// The decoder stops rather than allocate more than `maxDecodedBytes`.
+bool decodeAudioFloat(const std::string &path, int sampleRate, int channels,
+                      int *outChannels, std::vector<float> *outSamples, std::string *error,
+                      std::size_t maxDecodedBytes = kMaxDecodedAudioBytes);
 
 // Decodes a still or animated picture (the Picture block's gif/apng/webp support)
 // into top-row-first RGBA8 frames, scaled down so the longest side is at most
@@ -73,7 +81,8 @@ public:
     ChildProcess &operator=(const ChildProcess &) = delete;
 
     // `args` excludes the program name; it is taken from args[0].
-    bool start(const std::vector<std::string> &args, std::string *error);
+    bool start(const std::vector<std::string> &args, std::string *error,
+               std::size_t maxStdoutBytes = 0);
     bool write(const void *data, size_t size);
     bool closeStdin();
     // Waits for exit; returns true when the exit code was zero.
@@ -83,6 +92,7 @@ public:
     // Everything the child wrote to stdout (decoded PCM, probe JSON, ...).
     std::string stdoutText() const;
     std::string stderrText() const;
+    bool stdoutLimitExceeded() const;
 
 private:
     void *handle_ = nullptr;   // PROCESS_INFORMATION*
@@ -96,6 +106,7 @@ private:
     mutable std::mutex textMutex_;
     std::string stderrText_;
     std::string stdoutText_;
+    bool stdoutLimitExceeded_ = false;
 };
 
 }  // namespace pf

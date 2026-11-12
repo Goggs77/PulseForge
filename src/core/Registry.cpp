@@ -54,11 +54,11 @@ float follow(Node &node, const char *key, float target, float attack, float rele
     return next;
 }
 
-const AnalysisData *analysisFrom(const std::vector<Value> &in, const EvalContext &ctx, size_t port) {
+const AnalysisData *analysisFrom(const std::vector<Value> &in, size_t port) {
     // A connected Analysis port is authoritative even when it carries no data;
-    // only an unconnected port falls back to the project's decoded analysis.
+    // an unconnected port means silence, never the project's decoded analysis.
     if (port < in.size() && in[port].type == PortType::Analysis) return in[port].analysis.get();
-    return ctx.analysis.get();
+    return nullptr;
 }
 
 float scalarFrom(const std::vector<Value> &in, size_t port) {
@@ -343,6 +343,14 @@ void evalPulse(Node &node, EvalContext &ctx, const std::vector<Value> &in, std::
     const double phase = (ctx.time + offset) / std::max(1e-4f, beatLength);
     const float fract = static_cast<float>(phase - std::floor(phase));
     out[0] = Value::makeScalar(std::exp(-fract * decay * 9.0f));
+    const std::int64_t cell = static_cast<std::int64_t>(std::floor(phase));
+    const bool pulse = !node.pulseCellValid
+                           ? static_cast<double>(fract) * beatLength <=
+                                 static_cast<double>(dtOf(ctx)) * 0.5 + 1.0e-6
+                           : cell != node.pulseLastCell;
+    node.pulseLastCell = cell;
+    node.pulseCellValid = true;
+    out[1] = Value::makeScalar(pulse ? 1.0f : 0.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +374,20 @@ void evalAnalyzer(Node &node, EvalContext &ctx, const std::vector<Value> &in, st
     }
 
     AnalysisPtr analysis;
-    if (ctx.analysis && audio == ctx.audio) {
+    const bool projectAnalysis = ctx.analysis && audio == ctx.audio;
+    const bool insideProjectAnalysis =
+        projectAnalysis && ctx.analysis->coversTime(ctx.audioTime);
+    if (projectAnalysis && !insideProjectAnalysis) {
+        // A fixed-length video can continue after the media ends. Analysis is
+        // silence there; clamping to the final FFT frame would keep the last
+        // spectrum reactive forever and make preview disagree with the mute tail.
+        for (size_t i = 1; i < out.size(); ++i) out[i] = Value::makeScalar(0.0f);
+        node.runtimeAnalysis.reset();
+        node.runtimeAnalysisKey.clear();
+        node.status = "past audio end";
+        return;
+    }
+    if (insideProjectAnalysis) {
         // The project's decoded clip already has a whole-file analysis.
         analysis = ctx.analysis;
     } else {
@@ -454,7 +475,7 @@ void evalAnalyzer(Node &node, EvalContext &ctx, const std::vector<Value> &in, st
 }
 
 void evalBand(Node &node, EvalContext &ctx, const std::vector<Value> &in, std::vector<Value> &out) {
-    const AnalysisData *analysis = analysisFrom(in, ctx, 0);
+    const AnalysisData *analysis = analysisFrom(in, 0);
     const float gain = node.pfloat("gain", 1.0f);
     const float curve = std::max(0.05f, node.pfloat("curve", 1.0f));
     const float gate = node.pfloat("gate", 0.0f);
@@ -574,7 +595,6 @@ void evalDynamics(Node &node, EvalContext &ctx, const std::vector<Value> &in,
                   std::vector<Value> &out) {
     const AudioBuffer *source = nullptr;
     if (!in.empty() && in[0].audio) source = in[0].audio.get();
-    else if (ctx.audio) source = ctx.audio.get();
 
     DynamicsSettings settings;
     settings.expand = node.pint("mode", 0) == 1;
@@ -821,7 +841,10 @@ void evalDac(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     out[0].type = PortType::Audio;
     const AudioPtr carrier =
         (!in.empty() && in[0].type == PortType::Scalar) ? in[0].carrier : nullptr;
-    const AudioBuffer *format = carrier ? carrier.get() : ctx.audio.get();
+    // A synthesised DC/ramp has no Audio dependency at all. Using the project
+    // clip as a format fallback silently tied its duration and sample rate to
+    // an invisible media connection and truncated DAC output at source EOF.
+    const AudioBuffer *format = carrier.get();
     const int sampleRate = format ? std::clamp(format->sampleRate, 8000, 384000) : 48000;
     const int channels =
         std::clamp(static_cast<int>(node.inputPorts().size()), 1, 8);
@@ -1343,22 +1366,60 @@ void evalAutomation(Node &node, EvalContext &ctx, const std::vector<Value> &in, 
 
 void evalAmount(Node &node, EvalContext &ctx, const std::vector<Value> &in, std::vector<Value> &out) {
     (void)ctx;
-    const float value = scalarFrom(in, 0);
+    const float dry = scalarFrom(in, 0);
     const bool hasAmount = in.size() > 1 && in[1].type == PortType::Scalar;
     const bool gainConnected = in.size() > 2 && in[2].type == PortType::Scalar;
     const bool offsetConnected = in.size() > 3 && in[3].type == PortType::Scalar;
-    float amount = hasAmount ? in[1].scalar : node.pfloat("amount", 1.0f);
-    amount = std::pow(std::clamp(amount, 0.0f, 4.0f), std::max(0.05f, node.pfloat("curve", 1.0f)));
-    float gain = node.pfloat("gain", 1.0f);
-    if (gainConnected) gain *= std::max(0.0f, 1.0f + in[2].scalar);
+    const float amount =
+        std::clamp(hasAmount ? in[1].scalar : node.pfloat("amount", 1.0f), 0.0f, 1.0f);
+
+    float gainDb = node.pfloat("gain", 0.0f);
+    if (gainConnected) gainDb += in[2].scalar * 24.0f;
+    gainDb = std::clamp(gainDb, -96.0f, 36.0f);
+    const float gain = gainDb <= -96.0f ? 0.0f : std::pow(10.0f, gainDb / 20.0f);
+
+    const float shapeBlend = std::clamp(node.pfloat("curve", 0.0f), 0.0f, 1.0f);
+    float wet = dry * gain;
+    wet = lerp(wet, static_cast<float>(std::cbrt(static_cast<double>(wet))), shapeBlend);
+
     float offset = node.pfloat("offset", 0.0f);
     if (offsetConnected) offset += in[3].scalar;
-    node.publishEffective("gain", gain);
+    wet += offset;
+
+    const int steps = std::max(0, node.pint("quantize", 0));
+    if (steps > 0) {
+        wet = std::round(std::clamp(wet, -1.0f, 1.0f) * static_cast<float>(steps)) /
+              static_cast<float>(steps);
+    }
+
+    const float result = amount <= 0.0f
+                             ? dry
+                             : (amount >= 1.0f ? wet : dry + (wet - dry) * amount);
+    node.publishEffective("amount", amount);
+    node.publishEffective("gain", gainDb);
+    node.publishEffective("curve", shapeBlend);
     node.publishEffective("offset", offset);
-    float result = value * amount * gain + offset;
-    const int steps = node.pint("quantize", 0);
-    if (steps > 1) result = std::round(result * static_cast<float>(steps)) / static_cast<float>(steps);
     out[0] = Value::makeScalar(result);
+}
+
+// Modulo Counter: a Trigger advances a retained integer through 0..modulus-1.
+// The modulus is intentionally an Inspector parameter rather than a port.
+void evalModuloCounter(Node &node, EvalContext &ctx, const std::vector<Value> &in,
+                       std::vector<Value> &out) {
+    (void)ctx;
+    const int modulus = std::clamp(node.pint("modulus", 8), 2, 64);
+    if (node.counterModulus != modulus) {
+        node.counterModulus = modulus;
+        node.counterValue %= modulus;
+    }
+    if (node.triggerStruck(0, in)) {
+        node.counterValue = (node.counterValue + 1) % modulus;
+    }
+    if (node.publishReadouts) {
+        node.runtimeState["counter.value"] = node.counterValue;
+        node.runtimeState["counter.modulus"] = modulus;
+    }
+    out[0] = Value::makeScalar(static_cast<float>(node.counterValue));
 }
 
 // Ringbuffer: records the incoming scalar and hands back the live value, the
@@ -1402,6 +1463,13 @@ void evalRingbuffer(Node &node, EvalContext &ctx, const std::vector<Value> &in,
         }
     }
     const int size = std::max(2, node.ringCapacity);
+    if (node.triggerStruck(3, in)) {
+        std::fill(node.ringValues.begin(), node.ringValues.end(), 0.0f);
+        node.ringHead = 0;
+        node.ringCount = 0;
+        node.ringSum = 0.0;
+    }
+    if (node.triggerStruck(4, in)) node.ringPhase = 0.0;
     // O(1) ring: push, running sum and read pointer all avoid the old O(size)
     // shift/sum, which was too slow inside an audio-rate region.
     if (node.ringCount < size) {
@@ -1466,7 +1534,8 @@ void evalRingbuffer(Node &node, EvalContext &ctx, const std::vector<Value> &in,
 // it processes every audio sample with fs = sample rate.
 void evalSignalFilter(Node &node, EvalContext &ctx, const std::vector<Value> &in,
                       std::vector<Value> &out) {
-    const double input = scalarFrom(in, 0);
+    double input = scalarFrom(in, 0);
+    if (node.triggerStruck(3, in)) input += 1.0;
     const double fs = rateOf(ctx);
     if (node.filterEvalSerial != ctx.evaluation) {
         node.filterEvalSerial = ctx.evaluation;
@@ -1595,6 +1664,9 @@ void evalGuard(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     const bool blocked = isNan || positiveInf || negativeInf;
     if (node.publishReadouts) node.runtimeState["blocked"] = blocked ? 1.0 : 0.0;
     out[0] = Value::makeScalar(blocked ? 0.0f : value);
+    out[1] = Value::makeScalar(isNan ? 1.0f : 0.0f);
+    out[2] = Value::makeScalar(positiveInf ? 1.0f : 0.0f);
+    out[3] = Value::makeScalar(negativeInf ? 1.0f : 0.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -1753,7 +1825,7 @@ void evalSpectrum(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     // imported one.
     ctx.renderer->uploadAnalysisTextures(*analysis, ctx.audioTime);
     ctx.renderer->drawShaderPass(shader, ctx, Texture2D{}, Texture2D{}, feedback, user, 8, colorA,
-                                 colorB, ShaderVectorUniforms{});
+                                 colorB, ShaderVectorUniforms{}, analysis);
     ctx.renderer->endTarget();
 
     if (feedbackTarget) {
@@ -1793,6 +1865,8 @@ void evalShader(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     ShaderVectorUniforms vectors;
     Color colorA = node.pcolor("colorA");
     Color colorB = node.pcolor("colorB");
+    const AnalysisData *analysis = nullptr;
+    float beat = 0.0f;
     Texture2D prev{};
     Texture2D input2{};
     for (size_t port = 0; port < ports.size() && port < in.size(); ++port) {
@@ -1803,6 +1877,10 @@ void evalShader(Node &node, EvalContext &ctx, const std::vector<Value> &in,
         }
         if (name == "uInput2" && in[port].image) {
             input2 = in[port].image->texture.texture;
+        } else if (name == "Analysis" && in[port].type == PortType::Analysis) {
+            analysis = in[port].analysis.get();
+        } else if (name == "Beat" && in[port].type == PortType::Scalar) {
+            beat = in[port].scalar;
         } else if (name.rfind("uUser[", 0) == 0 && in[port].type == PortType::Scalar) {
             const int slot = std::atoi(name.c_str() + 6);
             if (slot >= 0 && slot < 8) user[slot] = in[port].scalar;
@@ -1847,7 +1925,7 @@ void evalShader(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     }
     ctx.renderer->beginTarget(target, true, Color{0, 0, 0, 255});
     ctx.renderer->drawShaderPass(shader, ctx, prev, input2, feedback, user, 8, colorA, colorB,
-                                 vectors);
+                                 vectors, analysis, beat);
     ctx.renderer->endTarget();
     if (feedbackTarget) {
         ctx.renderer->beginTarget(feedbackTarget, false, BLANK);
@@ -2280,7 +2358,6 @@ bool Registry::applyShaderPorts(Node &node, const ShaderLibrary &shaders, std::s
     }
     std::vector<ShaderInput> inputs;
     if (!shaders.describeInputs(file, &inputs, error)) {
-        node.clearInputPorts();
         return false;
     }
     std::vector<PortDesc> ports;
@@ -2403,12 +2480,13 @@ void Registry::registerBuiltins() {
         def.category = "Timing";
         def.label = "Beat Pulse";
         def.description =
-            "Decaying trigger on a musical division, handy for stabs and envelopes. Tempo, decay "
-            "and offset can be modulated; the tempo input shifts the rate by octaves.";
+            "Decaying envelope plus a one-evaluation Trigger on each musical division. Tempo, "
+            "decay and offset can be modulated; the tempo input shifts the rate by octaves.";
         def.inputs = {PortDesc{"Tempo", PortType::Scalar, "BPM x 2^input"},
                       PortDesc{"Decay", PortType::Scalar, "scales the decay"},
                       PortDesc{"Offset", PortType::Scalar, "shifts the phase by 0.25 s per unit"}};
-        def.outputs = {PortDesc{"Pulse", PortType::Scalar, "0..1"}};
+        def.outputs = {PortDesc{"Pulse", PortType::Scalar, "decaying 0..1 envelope"},
+                       PortDesc{"Trigger", PortType::Trigger, "1 on a beat, otherwise 0"}};
         def.params = {
             makeParam("bpm", "Tempo (BPM)", 120.0f, 20.0f, 300.0f, 1.0f, "Pulse"),
             makeEnumParam("division", "Division", {"1/1", "1/2", "1/4", "1/8", "1/16"}, 2, "Pulse"),
@@ -2933,11 +3011,10 @@ void Registry::registerBuiltins() {
         def.category = "Modulation";
         def.label = "Automation";
         def.description =
-            "Keyframed curve over the project timeline, edited here in the block. Unipolar maps "
-            "the curve to 0..1, bipolar to -1..1. Depth and offset can be modulated. Slice mode "
-            "puts the curve on a Start..Finish window drawn on the timeline: before Start it "
-            "holds the first value, after Finish the last one, and a Start after Finish plays "
-            "the curve backwards. The slice handles are draggable under the waveform.";
+            "Keyframed automation over the matching audio section. Click to add, drag to move, "
+            "or right-click a key for exact time/value, deletion and incoming-segment easing. "
+            "Unipolar maps 0..1; bipolar maps -1..1. Depth and offset are modulatable. Slice "
+            "maps Start..Finish and Loop repeats the curve.";
         def.inputs = {PortDesc{"Depth", PortType::Scalar, "scales the depth"},
                       PortDesc{"Offset", PortType::Scalar, "added to the output"}};
         def.outputs = {PortDesc{"Value", PortType::Scalar}};
@@ -2969,18 +3046,23 @@ void Registry::registerBuiltins() {
         def.category = "Modulation";
         def.label = "Amount / VCA";
         def.description =
-            "Scales a signal by a constant or by a second modulation input. Amount, gain and "
-            "offset can all be modulated.";
-        def.inputs = {PortDesc{"In", PortType::Scalar}, PortDesc{"Amount", PortType::Scalar},
-                      PortDesc{"Gain", PortType::Scalar, "scales the gain"},
-                      PortDesc{"Offset", PortType::Scalar, "added to the output"}};
+            "Blends the untouched dry Scalar with a processed wet path. The wet path applies "
+            "Gain in dB, blends towards a signed cube-root waveshaper, adds Offset, then "
+            "optionally quantizes before the final dry/wet mix.";
+        def.inputs = {PortDesc{"In", PortType::Scalar},
+                      PortDesc{"Amount", PortType::Scalar, "0 = dry, 1 = wet"},
+                      PortDesc{"Gain", PortType::Scalar, "adds 24 dB per unit"},
+                      PortDesc{"Offset", PortType::Scalar, "added to the wet path"}};
         def.outputs = {PortDesc{"Out", PortType::Scalar}};
+        Param gain = makeParam("gain", "Gain (dB, min = -inf)", 0.0f, -96.0f, 36.0f, 0.1f,
+                               "Gain");
+        gain.valueFormat = "%.1f dB";
         def.params = {
-            makeParam("amount", "Amount", 1.0f, 0.0f, 4.0f, 0.001f, "Amount"),
-            makeParam("gain", "Gain", 1.0f, -8.0f, 8.0f, 0.01f, "Amount"),
-            makeParam("offset", "Offset", 0.0f, -8.0f, 8.0f, 0.01f, "Amount"),
-            makeParam("curve", "Curve", 1.0f, 0.05f, 4.0f, 0.01f, "Shape"),
-            makeIntParam("quantize", "Quantise steps (0 = off)", 0, 0, 64, "Shape"),
+            makeParam("amount", "Amount", 1.0f, 0.0f, 1.0f, 0.001f, "Mix"),
+            gain,
+            makeParam("offset", "Offset", 0.0f, -8.0f, 8.0f, 0.01f, "Wet"),
+            makeParam("curve", "Cube-root blend", 0.0f, 0.0f, 1.0f, 0.001f, "Wet"),
+            makeIntParam("quantize", "Quantise steps (0 = off)", 0, 0, 64, "Wet"),
         };
         def.evaluate = evalAmount;
         add(std::move(def));
@@ -2995,10 +3077,13 @@ void Registry::registerBuiltins() {
             "average of the buffer, and the value the read pointer is currently passing over. The "
             "loop speed can be modulated in octaves. At video rate the size is in samples; when "
             "driven by an ADC it is measured in seconds of audio. Phase offset shifts the read "
-            "head without changing its speed.";
+            "head without changing its speed. Trigger inputs clear the stored signal or reset the "
+            "read phase without changing Inspector parameters.";
         def.inputs = {PortDesc{"In", PortType::Scalar},
                       PortDesc{"Speed", PortType::Scalar, "loops/s x 2^input"},
-                      PortDesc{"Phase offset", PortType::Scalar, "adds turns to the read head"}};
+                      PortDesc{"Phase offset", PortType::Scalar, "adds turns to the read head"},
+                      PortDesc{"Clean", PortType::Trigger, "zero and restart the buffer"},
+                      PortDesc{"Reset Phase", PortType::Trigger, "set the read phase to zero"}};
         def.outputs = {PortDesc{"Input", PortType::Scalar},
                        PortDesc{"Average", PortType::Scalar},
                        PortDesc{"Buffer", PortType::Scalar}};
@@ -3023,10 +3108,12 @@ void Registry::registerBuiltins() {
             "Zero-latency biquad (RBJ, transposed direct form II): low pass, high pass or "
             "band pass. Outside an ADC -> DAC region it filters modulation at the video frame "
             "rate; inside one it filters every audio sample at the audio rate. Cutoff and "
-            "resonance can be modulated in octaves.";
+            "resonance can be modulated in octaves. Its Trigger input injects a one-sample +1 "
+            "spike for impulse-response measurement.";
         def.inputs = {PortDesc{"In", PortType::Scalar},
                       PortDesc{"Cutoff", PortType::Scalar, "Hz x 2^input"},
-                      PortDesc{"Resonance", PortType::Scalar, "Q x 2^input"}};
+                      PortDesc{"Resonance", PortType::Scalar, "Q x 2^input"},
+                      PortDesc{"Impulse", PortType::Trigger, "inject a one-sample +1 spike"}};
         def.outputs = {PortDesc{"Out", PortType::Scalar}};
         Param cutoff = makeParam("cutoff", "Cutoff (Hz)", 4.0f, 0.01f, 20000.0f, 0.01f, "Filter",
                                  true, 0.01f);
@@ -3037,6 +3124,23 @@ void Registry::registerBuiltins() {
             makeParam("resonance", "Resonance (Q)", 0.707f, 0.05f, 20.0f, 0.001f, "Filter"),
         };
         def.evaluate = evalSignalFilter;
+        add(std::move(def));
+    }
+    {
+        NodeDef def;
+        def.kind = "mod.counter";
+        def.category = "Modulation";
+        def.label = "Modulo Counter";
+        def.description =
+            "A retained integer advanced by rising Trigger edges. Each strike adds one and wraps "
+            "through zero at the Inspector-configured modulus. The output is always a Scalar "
+            "integer from 0 to modulus-1.";
+        def.inputs = {PortDesc{"Step", PortType::Trigger, "advance by one"}};
+        def.outputs = {PortDesc{"Value", PortType::Scalar}};
+        def.params = {
+            makeIntParam("modulus", "Modulus", 8, 2, 64, "Counter"),
+        };
+        def.evaluate = evalModuloCounter;
         add(std::move(def));
     }
 
@@ -3339,9 +3443,13 @@ void Registry::registerBuiltins() {
         def.label = "Guard";
         def.description =
             "Silences non-finite scalars: NaN and +/-Inf inputs become 0. Three lamps show which "
-            "kind of value was last seen.";
+            "kind of value was last seen, and matching Trigger outputs report the current "
+            "condition.";
         def.inputs = {PortDesc{"In", PortType::Scalar}};
-        def.outputs = {PortDesc{"Out", PortType::Scalar}};
+        def.outputs = {PortDesc{"Out", PortType::Scalar},
+                       PortDesc{"NaN", PortType::Trigger, "NaN detected"},
+                       PortDesc{"+Inf", PortType::Trigger, "positive infinity detected"},
+                       PortDesc{"-Inf", PortType::Trigger, "negative infinity detected"}};
         def.params = {};
         def.evaluate = evalGuard;
         add(std::move(def));

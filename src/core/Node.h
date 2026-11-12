@@ -23,6 +23,9 @@ struct EvalContext {
     int width = 1920;
     int height = 1080;
     bool offline = false;   // true while exporting
+    // An offline audio pre-pass already produced the exported soundtrack. The
+    // video pass may then skip ADC/DAC regions that cannot reach Video Output.
+    bool audioOutputAlreadyRendered = false;
     double audioTime = 0.0; // position inside the audio clip
     // True while an ADC-driven Scalar region is evaluated once per audio sample
     // instead of once per video frame. A downstream DAC is optional.
@@ -142,6 +145,16 @@ public:
     std::vector<float> historyA;
     std::vector<float> historyB;
     int historyCount = 0;  // samples pushed so far, used to fade in
+    // Previous value for every Trigger input, indexed by input port. A strike
+    // occurs only on the rising edge into [1, +inf).
+    std::vector<float> triggerPrevious;
+    // Beat Pulse emits a one-evaluation trigger whenever the beat cell changes.
+    std::int64_t pulseLastCell = 0;
+    bool pulseCellValid = false;
+    // Modulo Counter state. The modulus is mirrored from its parameter here so
+    // a parameter edit can normalize the retained integer deterministically.
+    int counterValue = 0;
+    int counterModulus = 0;
     // O(1) ring used by the Ringbuffer block at audio rate. `ringHead` is the
     // oldest sample while ringCount > 0. Never serialised.
     std::vector<float> ringValues;
@@ -189,6 +202,9 @@ public:
     static void pushHistory(std::vector<float> &buffer, float value, int capacity);
     // Reads a sample where 0 is the oldest and 1 the newest.
     static float historyAt(const std::vector<float> &buffer, int capacity, int count, float position);
+    // Evaluates the Trigger bound to `port`. Callers invoke this once, directly
+    // beside the one action that port performs.
+    bool triggerStruck(size_t port, const std::vector<Value> &inputs);
     // Appends mono samples covering clip frames [startFrame, startFrame+frames)
     // to the Spectrum wave history, resetting it when the incoming window does
     // not continue what is already there (a seek or a rewired source).
@@ -241,6 +257,10 @@ public:
     // Fills in any missing parameters from the definition; keeps values of
     // matching keys so saved projects stay compatible when a block gains one.
     void ensureParams(const NodeDef &definition);
+    // Clears every runtime/signal-history field for a timeline discontinuity,
+    // project import, seek, loop, or isolated export. Serialized parameters are
+    // deliberately untouched.
+    void resetSignalState();
 
     std::string displayTitle() const { return title.empty() ? (def ? def->label : kind) : title; }
 };

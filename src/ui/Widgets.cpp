@@ -8,6 +8,7 @@
 #include <cstring>
 #include <unordered_map>
 
+#include "dsp/AudioClip.h"
 #include "render/Palette.h"
 #include "core/TextEdit.h"
 
@@ -36,7 +37,7 @@ struct PopupDrawScope {
 // Double-click tracking (slider value editing, word selection), keyed by widget id.
 std::unordered_map<int, double> gLastClickTime;
 
-enum class PopupKind { None, List, Color };
+enum class PopupKind { None, List, Color, CurveKey };
 struct PopupState {
     PopupKind kind = PopupKind::None;
     int ownerId = -1;  // stable id of the widget that owns the popup
@@ -55,6 +56,23 @@ struct PopupState {
     float hue = 0.0f;
     float saturation = 1.0f;
     float valueOf = 1.0f;
+    // A keyframe context editor stores values rather than a pointer into the
+    // Inspector's current frame. The owning curve consumes the result on the
+    // following frame; deletion is a separate flag so an index is never used
+    // after the key has already disappeared.
+    int curveKeyIndex = -1;
+    double curveTime = 0.0;
+    float curveValue = 0.0f;
+    int curveEasing = 0;
+    bool curveBipolar = false;
+    double curveDomainStart = 0.0;
+    double curveDomainSpan = 1.0;
+    double curveBoundLo = 0.0;
+    double curveBoundHi = 1.0;
+    bool curveHasPrevious = false;
+    int curveKeyCount = 0;
+    bool hasCurveKeyResult = false;
+    bool hasCurveDeleteResult = false;
     bool openedThisFrame = false;
     float scroll = 0.0f;
 };
@@ -107,6 +125,8 @@ bool pointIn(Rectangle r, Vector2 p) {
     return p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height;
 }
 
+bool pointInActiveClip(Vector2 p) { return !gScrollClipActive || pointIn(gScrollClip, p); }
+
 // Panels that are busy (async audio loading) block the mouse inside their rect:
 // the widgets there keep drawing - normally, without a hover state - but cannot
 // be hovered or clicked. The app sets the regions every frame.
@@ -115,6 +135,13 @@ std::vector<Rectangle> gBlockedRegions;
 bool regionBlocked(Rectangle region) {
     for (const Rectangle &blocked : gBlockedRegions) {
         if (CheckCollisionRecs(region, blocked)) return true;
+    }
+    return false;
+}
+
+bool pointBlocked(Vector2 p) {
+    for (const Rectangle &blocked : gBlockedRegions) {
+        if (pointIn(blocked, p)) return true;
     }
     return false;
 }
@@ -438,6 +465,8 @@ void cancelEdits() {
         gPopup.kind = PopupKind::None;
         gPopup.hasListResult = false;
         gPopup.hasColorResult = false;
+        gPopup.hasCurveKeyResult = false;
+        gPopup.hasCurveDeleteResult = false;
     }
 }
 
@@ -1303,11 +1332,40 @@ bool floatField(Rectangle r, float *value, float lo, float hi, const char *forma
     return *value != before;
 }
 
-bool curveEditor(Rectangle r, Param *curve, bool bipolar, double playhead01, int stableId) {
+bool curveEditor(Rectangle r, Param *curve, const CurveEditorOptions &options, int stableId) {
     if (!curve) return false;
     const Theme &t = theme();
     const int id = stableId != 0 ? stableId : nextId();
     bool changed = false;
+
+    // The popup is drawn after the Inspector, so its edits arrive one frame
+    // later. Apply them here rather than retaining a pointer to this Param.
+    if (gPopup.ownerId == id && gPopup.hasCurveDeleteResult) {
+        if (gPopup.curveKeyIndex >= 0 &&
+            gPopup.curveKeyIndex < static_cast<int>(curve->keys.size()) &&
+            curve->keys.size() > 2) {
+            curve->keys.erase(curve->keys.begin() + gPopup.curveKeyIndex);
+            changed = true;
+        }
+        gPopup.hasCurveDeleteResult = false;
+    }
+    if (gPopup.ownerId == id && gPopup.hasCurveKeyResult) {
+        if (gPopup.curveKeyIndex >= 0 &&
+            gPopup.curveKeyIndex < static_cast<int>(curve->keys.size())) {
+            Keyframe &key = curve->keys[static_cast<size_t>(gPopup.curveKeyIndex)];
+            const double nextTime = std::clamp(gPopup.curveTime, gPopup.curveBoundLo,
+                                               gPopup.curveBoundHi);
+            const float nextValue = std::clamp(gPopup.curveValue, 0.0f, 1.0f);
+            const int nextEasing = normalizeCurveEasing(gPopup.curveEasing);
+            if (key.time != nextTime || key.value != nextValue || key.easing != nextEasing) {
+                key.time = nextTime;
+                key.value = nextValue;
+                key.easing = nextEasing;
+                changed = true;
+            }
+        }
+        gPopup.hasCurveKeyResult = false;
+    }
 
     auto toY = [&](float v) { return r.y + (1.0f - v) * r.height; };
     auto toValue = [&](float y) { return std::clamp(1.0f - (y - r.y) / r.height, 0.0f, 1.0f); };
@@ -1316,8 +1374,53 @@ bool curveEditor(Rectangle r, Param *curve, bool bipolar, double playhead01, int
         return std::clamp(static_cast<double>((x - r.x) / std::max(1.0f, r.width)), 0.0, 1.0);
     };
 
+    beginWidgetClip(r);
+
     // ---- frame ------------------------------------------------------------
     DrawRectangleRounded(r, roundness(r, s(6.0f)), 4, palette::modulate(t.panelAlt, 0.7f));
+
+    // Opaque waveform bed for the exact automation domain. The overview is
+    // already cached by AudioClip, so this costs one bucket lookup per column
+    // rather than walking the decoded samples.
+    if (options.audioClip && options.audioClip->valid()) {
+        const int buckets = options.audioClip->overviewBuckets();
+        const int columns = std::max(1, static_cast<int>(r.width));
+        const float centerY = r.y + r.height * 0.5f;
+        const float halfHeight = r.height * 0.46f;
+        Color waveform = palette::mix(t.panelAlt, t.accentDim, 0.42f);
+        waveform.a = 255;
+        for (int i = 0; i < columns; ++i) {
+            const double fraction = (static_cast<double>(i) + 0.5) / columns;
+            const double sourceTime =
+                options.audioStartSeconds + fraction * options.audioSpanSeconds;
+            if (sourceTime < 0.0 || sourceTime > options.audioClip->duration() || buckets <= 0) {
+                continue;
+            }
+            const int bucket = std::clamp(
+                static_cast<int>(sourceTime / options.audioClip->duration() *
+                                 static_cast<double>(buckets)),
+                0, buckets - 1);
+            const float lo = std::clamp(options.audioClip->overviewMin(bucket), -1.0f, 1.0f);
+            const float hi = std::clamp(options.audioClip->overviewMax(bucket), -1.0f, 1.0f);
+            const float top = centerY - hi * halfHeight;
+            const float bottom = centerY - lo * halfHeight;
+            DrawRectangle(static_cast<int>(r.x) + i, static_cast<int>(top), 1,
+                          std::max(1, static_cast<int>(bottom - top)), waveform);
+        }
+        char audioLabel[64];
+        const double first =
+            std::min(options.audioStartSeconds,
+                     options.audioStartSeconds + options.audioSpanSeconds);
+        const double last =
+            std::max(options.audioStartSeconds,
+                     options.audioStartSeconds + options.audioSpanSeconds);
+        std::snprintf(audioLabel, sizeof(audioLabel), "audio %.2f-%.2f s", first, last);
+        drawTextClipped(Rectangle{r.x + r.width * 0.48f, r.y, r.width * 0.48f,
+                                  s(16.0f)},
+                        audioLabel, 9.5f, palette::withAlpha(t.textDim, 0.95f),
+                        Align::Right);
+    }
+
     for (int i = 1; i < 4; ++i) {
         const float x = r.x + r.width * static_cast<float>(i) / 4.0f;
         DrawLine(static_cast<int>(x), static_cast<int>(r.y), static_cast<int>(x),
@@ -1329,18 +1432,25 @@ bool curveEditor(Rectangle r, Param *curve, bool bipolar, double playhead01, int
                  static_cast<int>(y), palette::withAlpha(t.border, 0.35f));
     }
     // Zero line: the centre for bipolar curves, the bottom for unipolar ones.
-    const float zeroY = bipolar ? toY(0.5f) : toY(0.0f);
+    const float zeroY = options.bipolar ? toY(0.5f) : toY(0.0f);
     DrawLine(static_cast<int>(r.x), static_cast<int>(zeroY), static_cast<int>(r.x + r.width),
              static_cast<int>(zeroY), palette::withAlpha(t.textDim, 0.7f));
     DrawRectangleRoundedLines(r, roundness(r, s(6.0f)), 4, t.border);
 
     // Range labels.
-    char top[16], bottom[16];
-    std::snprintf(top, sizeof(top), "%.0f", bipolar ? 1.0 : 1.0);
-    std::snprintf(bottom, sizeof(bottom), "%.0f", bipolar ? -1.0 : 0.0);
-    drawText(Rectangle{r.x + 4.0f, r.y, 30.0f, 12.0f}, top, 10.0f,
+    char top[16], middle[16], bottom[16];
+    std::snprintf(top, sizeof(top), "%.0f", 1.0);
+    std::snprintf(middle, sizeof(middle), "%.0f", 0.0);
+    std::snprintf(bottom, sizeof(bottom), "%.0f", options.bipolar ? -1.0 : 0.0);
+    drawText(Rectangle{r.x + s(4.0f), r.y, s(30.0f), s(14.0f)}, top, 10.0f,
              palette::withAlpha(t.textDim, 0.9f));
-    drawText(Rectangle{r.x + 4.0f, r.y + r.height - 12.0f, 30.0f, 12.0f}, bottom, 10.0f,
+    if (options.bipolar) {
+        drawText(Rectangle{r.x + s(4.0f), zeroY - s(7.0f), s(30.0f), s(14.0f)},
+                 middle, 10.0f, palette::withAlpha(t.textDim, 0.9f));
+    }
+    drawText(Rectangle{r.x + s(4.0f), r.y + r.height - s(14.0f), s(30.0f),
+                       s(14.0f)},
+             bottom, 10.0f,
              palette::withAlpha(t.textDim, 0.9f));
 
     // ---- curve ------------------------------------------------------------
@@ -1349,39 +1459,77 @@ bool curveEditor(Rectangle r, Param *curve, bool bipolar, double playhead01, int
     for (int i = 1; i <= samples; ++i) {
         const double time = static_cast<double>(i) / samples;
         const Vector2 point{toX(time), toY(curve->evalCurve(time))};
-        DrawLineEx(previous, point, 2.0f, t.accentAlt);
+        DrawLineEx(previous, point, s(2.0f), t.accentAlt);
         previous = point;
     }
 
     // Playhead.
-    const float playX = toX(std::clamp(playhead01, 0.0, 1.0));
+    const float playX = toX(std::clamp(options.playhead01, 0.0, 1.0));
     DrawLine(static_cast<int>(playX), static_cast<int>(r.y), static_cast<int>(playX),
              static_cast<int>(r.y + r.height), palette::withAlpha(t.warn, 0.85f));
 
     // ---- keys -------------------------------------------------------------
     const Vector2 mouse = GetMousePosition();
+    const bool interactive = !inputBlocked() && !pointBlocked(mouse);
+    const bool mouseVisible =
+        pointInActiveClip(mouse) && pointIn(Rectangle{r.x, r.y, r.width, r.height}, mouse);
+    if (!interactive && gCurveDragWidget == id) {
+        gCurveDragWidget = -1;
+        gCurveDragKey = -1;
+    }
     int hoveredKey = -1;
     for (size_t i = 0; i < curve->keys.size(); ++i) {
         const Keyframe &key = curve->keys[i];
         const Vector2 position{toX(key.time), toY(key.value)};
-        if (distance(position, mouse) < s(8.0f)) hoveredKey = static_cast<int>(i);
+        if (interactive && mouseVisible && distance(position, mouse) < s(8.0f)) {
+            hoveredKey = static_cast<int>(i);
+        }
         const bool active = hoveredKey == static_cast<int>(i) || (gCurveDragWidget == id &&
-                                                                  gCurveDragKey == static_cast<int>(i));
+                                                                  gCurveDragKey == static_cast<int>(i)) ||
+                            (gPopup.kind == PopupKind::CurveKey && gPopup.ownerId == id &&
+                             gPopup.curveKeyIndex == static_cast<int>(i));
         DrawCircleV(position, active ? s(6.0f) : s(4.5f), active ? t.warn : t.accent);
+        DrawCircleLinesV(position, active ? s(6.0f) : s(4.5f),
+                         palette::withAlpha(t.background, 0.9f));
     }
 
-    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+    if (interactive && mouseVisible && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) &&
+        hoveredKey >= 0) {
+        const Keyframe &key = curve->keys[static_cast<size_t>(hoveredKey)];
+        const CurveKeyBounds bounds = curveKeyBounds(*curve, static_cast<size_t>(hoveredKey));
+        gPopup.kind = PopupKind::CurveKey;
+        gPopup.ownerId = id;
+        gPopup.anchor = Rectangle{mouse.x, mouse.y, 0.0f, 0.0f};
+        gPopup.curveKeyIndex = hoveredKey;
+        gPopup.curveTime = key.time;
+        gPopup.curveValue = key.value;
+        gPopup.curveEasing = normalizeCurveEasing(key.easing);
+        gPopup.curveBipolar = options.bipolar;
+        gPopup.curveDomainStart = options.domainStartSeconds;
+        gPopup.curveDomainSpan = options.domainSpanSeconds;
+        gPopup.curveBoundLo = bounds.lo;
+        gPopup.curveBoundHi = bounds.hi;
+        gPopup.curveHasPrevious = hoveredKey > 0;
+        gPopup.curveKeyCount = static_cast<int>(curve->keys.size());
+        gPopup.hasCurveKeyResult = false;
+        gPopup.hasCurveDeleteResult = false;
+        gPopup.openedThisFrame = true;
+        gPopup.scroll = 0.0f;
+        gCurveDragWidget = -1;
+        gCurveDragKey = -1;
+    }
+    if (interactive && mouseVisible && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
         if (hoveredKey >= 0) {
             gCurveDragWidget = id;
             gCurveDragKey = hoveredKey;
-        } else if (pointIn(r, mouse)) {
+        } else {
             Keyframe key;
             key.time = toTime(mouse.x);
             key.value = toValue(mouse.y);
             key.easing = 3;
             curve->keys.push_back(key);
-            std::sort(curve->keys.begin(), curve->keys.end(),
-                      [](const Keyframe &a, const Keyframe &b) { return a.time < b.time; });
+            std::stable_sort(curve->keys.begin(), curve->keys.end(),
+                             [](const Keyframe &a, const Keyframe &b) { return a.time < b.time; });
             for (size_t i = 0; i < curve->keys.size(); ++i) {
                 if (curve->keys[i].time == key.time) gCurveDragKey = static_cast<int>(i);
             }
@@ -1402,22 +1550,20 @@ bool curveEditor(Rectangle r, Param *curve, bool bipolar, double playhead01, int
             changed = true;
         }
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
-            std::sort(curve->keys.begin(), curve->keys.end(),
-                      [](const Keyframe &a, const Keyframe &b) { return a.time < b.time; });
+            std::stable_sort(curve->keys.begin(), curve->keys.end(),
+                             [](const Keyframe &a, const Keyframe &b) { return a.time < b.time; });
             gCurveDragWidget = -1;
             gCurveDragKey = -1;
         }
     }
-    if (hoveredKey >= 0 && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && curve->keys.size() > 2) {
-        curve->keys.erase(curve->keys.begin() + hoveredKey);
-        changed = true;
-    }
 
     char info[64];
-    std::snprintf(info, sizeof(info), "%d keys  -  click to add, drag to move, right-click to delete",
+    std::snprintf(info, sizeof(info), "%d keys  -  click to add  -  right-click a key to edit",
                   static_cast<int>(curve->keys.size()));
-    drawText(Rectangle{r.x + 26.0f, r.y + r.height - 13.0f, r.width - 30.0f, 12.0f}, info, 10.0f,
-             palette::withAlpha(t.textDim, 0.9f));
+    drawTextClipped(Rectangle{r.x + s(26.0f), r.y + r.height - s(15.0f),
+                              r.width - s(32.0f), s(14.0f)},
+                    info, 10.0f, palette::withAlpha(t.textDim, 0.9f));
+    endWidgetClip();
     return changed;
 }
 
@@ -1468,14 +1614,15 @@ void scrollbar(Rectangle track, float *offset, float contentHeight, float viewHe
     const Rectangle initialThumb = scrollbarThumb(track, *offset, contentHeight, viewHeight);
     const float thumbHeight = initialThumb.height;
     const float maxOffset = contentHeight - viewHeight;
-    if (pointIn(track, GetMousePosition()) && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+    if (!inputBlocked() && pointIn(track, GetMousePosition()) &&
+        IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
         const float local = std::clamp((GetMouseY() - track.y - thumbHeight * 0.5f) /
                                            std::max(1.0f, track.height - thumbHeight),
                                        0.0f, 1.0f);
         *offset = local * maxOffset;
     }
     const Rectangle thumb = scrollbarThumb(track, *offset, contentHeight, viewHeight);
-    const bool isHovered = hovered(thumb) || hovered(track);
+    const bool isHovered = !inputBlocked() && (hovered(thumb) || hovered(track));
     DrawRectangleRounded(thumb, roundness(thumb, thumb.width * 0.5f), 6, isHovered ? t.accent : t.accentDim);
 }
 
@@ -1491,6 +1638,182 @@ bool scrollWheel(float *offset, float contentHeight, float viewHeight) {
 // Popups
 // ---------------------------------------------------------------------------
 
+namespace {
+
+void drawCurveKeyPopup(bool justOpened) {
+    const Theme &t = theme();
+    const Vector2 mouse = GetMousePosition();
+    const float padding = s(10.0f);
+    const float fieldHeight = s(22.0f);
+    const float familyHeight = s(21.0f);
+    const float familyGap = s(4.0f);
+    const float footerHeight = s(24.0f);
+    const float noteHeight = s(14.0f);
+    const float contentHeight =
+        padding * 2.0f + s(18.0f) + s(6.0f) + fieldHeight + s(7.0f) + s(15.0f) +
+        s(4.0f) + familyHeight * 3.0f + familyGap * 2.0f + s(6.0f) + familyHeight +
+        s(7.0f) + noteHeight + s(7.0f) + footerHeight;
+    const float width = std::min(s(350.0f), GetScreenWidth() - s(8.0f));
+    const float height = std::min(contentHeight, GetScreenHeight() - s(8.0f));
+    Rectangle box{gPopup.anchor.x + s(2.0f), gPopup.anchor.y + s(4.0f), width, height};
+    if (box.x + box.width > GetScreenWidth() - s(4.0f)) {
+        box.x = GetScreenWidth() - box.width - s(4.0f);
+    }
+    if (box.y + box.height > GetScreenHeight() - s(4.0f)) {
+        box.y = gPopup.anchor.y - box.height - s(4.0f);
+    }
+    box.x = std::max(s(4.0f), box.x);
+    box.y = std::max(s(4.0f), box.y);
+
+    DrawRectangle(static_cast<int>(box.x + s(2.0f)), static_cast<int>(box.y + s(3.0f)),
+                  static_cast<int>(box.width), static_cast<int>(box.height),
+                  palette::withAlpha(BLACK, 0.4f));
+    Color popupFill = t.panelRaised;
+    popupFill.a = 255;
+    DrawRectangleRounded(box, roundness(box, s(8.0f)), 5, popupFill);
+    DrawRectangleRoundedLines(box, roundness(box, s(8.0f)), 5, t.accent);
+
+    float y = box.y + padding;
+    char title[64];
+    std::snprintf(title, sizeof(title), "Key frame %d of %d", gPopup.curveKeyIndex + 1,
+                  gPopup.curveKeyCount);
+    drawText(Rectangle{box.x + padding, y, box.width - padding * 2.0f, s(18.0f)}, title,
+             13.0f, t.text, Align::Left, true);
+    y += s(24.0f);
+
+    const float innerWidth = box.width - padding * 2.0f;
+    const float columnGap = s(8.0f);
+    const float columnWidth = (innerWidth - columnGap) * 0.5f;
+    const float labelWidth = s(58.0f);
+    bool edited = false;
+
+    const double timeLo =
+        std::min(gPopup.curveDomainStart + gPopup.curveBoundLo * gPopup.curveDomainSpan,
+                 gPopup.curveDomainStart + gPopup.curveBoundHi * gPopup.curveDomainSpan);
+    const double timeHi =
+        std::max(gPopup.curveDomainStart + gPopup.curveBoundLo * gPopup.curveDomainSpan,
+                 gPopup.curveDomainStart + gPopup.curveBoundHi * gPopup.curveDomainSpan);
+    float timeSeconds = static_cast<float>(
+        gPopup.curveDomainStart + gPopup.curveTime * gPopup.curveDomainSpan);
+    drawText(Rectangle{box.x + padding, y, labelWidth, fieldHeight}, "Time (s)", 11.5f,
+             t.textDim);
+    if (floatField(Rectangle{box.x + padding + labelWidth, y + s(1.0f),
+                             columnWidth - labelWidth,
+                             fieldHeight - s(2.0f)},
+                   &timeSeconds, static_cast<float>(timeLo), static_cast<float>(timeHi),
+                   "%.3f", 74001)) {
+        const double normalized =
+            std::fabs(gPopup.curveDomainSpan) > 1e-9
+                ? (static_cast<double>(timeSeconds) - gPopup.curveDomainStart) /
+                      gPopup.curveDomainSpan
+                : 0.0;
+        gPopup.curveTime =
+            std::clamp(normalized, gPopup.curveBoundLo, gPopup.curveBoundHi);
+        edited = true;
+    }
+
+    float shownValue =
+        gPopup.curveBipolar ? gPopup.curveValue * 2.0f - 1.0f : gPopup.curveValue;
+    const float valueX = box.x + padding + columnWidth + columnGap;
+    drawText(Rectangle{valueX, y, labelWidth, fieldHeight}, "Value", 11.5f, t.textDim);
+    if (floatField(Rectangle{valueX + labelWidth, y + s(1.0f),
+                             columnWidth - labelWidth,
+                             fieldHeight - s(2.0f)},
+                   &shownValue, gPopup.curveBipolar ? -1.0f : 0.0f, 1.0f, "%.3f", 74002)) {
+        gPopup.curveValue =
+            std::clamp(gPopup.curveBipolar ? (shownValue + 1.0f) * 0.5f : shownValue, 0.0f,
+                       1.0f);
+        edited = true;
+    }
+    y += fieldHeight + s(7.0f);
+
+    drawText(Rectangle{box.x + padding, y, innerWidth, s(15.0f)},
+             "Easing from the previous key", 11.5f, t.textDim);
+    y += s(19.0f);
+
+    const CurveEasingFamily family = curveEasingFamily(gPopup.curveEasing);
+    const CurveEasingMode mode = curveEasingMode(gPopup.curveEasing);
+    const CurveEasingFamily families[] = {
+        CurveEasingFamily::Linear,      CurveEasingFamily::Quadratic,
+        CurveEasingFamily::Cubic,       CurveEasingFamily::Sine,
+        CurveEasingFamily::Exponential, CurveEasingFamily::Spring,
+        CurveEasingFamily::Step,
+    };
+    const float familyWidth = (innerWidth - familyGap * 2.0f) / 3.0f;
+    for (int i = 0; i < 7; ++i) {
+        const int row = i / 3;
+        const int column = i % 3;
+        const Rectangle option{
+            box.x + padding + static_cast<float>(column) * (familyWidth + familyGap),
+            y + static_cast<float>(row) * (familyHeight + familyGap), familyWidth,
+            familyHeight};
+        const char *tooltip = families[i] == CurveEasingFamily::Spring
+                                  ? "Elastic movement with a damped bounce"
+                                  : nullptr;
+        if (button(option, curveEasingFamilyName(families[i]), families[i] == family,
+                   gPopup.curveHasPrevious, tooltip)) {
+            const int next = curveEasingId(families[i], mode);
+            if (next != gPopup.curveEasing) {
+                gPopup.curveEasing = next;
+                edited = true;
+            }
+        }
+    }
+    y += familyHeight * 3.0f + familyGap * 2.0f + s(6.0f);
+
+    const bool modeAvailable = gPopup.curveHasPrevious &&
+                               family != CurveEasingFamily::Linear &&
+                               family != CurveEasingFamily::Step;
+    const float modeGap = s(5.0f);
+    const float modeWidth = (innerWidth - modeGap * 2.0f) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+        const CurveEasingMode optionMode = static_cast<CurveEasingMode>(i);
+        if (button(Rectangle{box.x + padding +
+                                 static_cast<float>(i) * (modeWidth + modeGap),
+                             y, modeWidth, familyHeight},
+                   curveEasingModeName(optionMode), mode == optionMode, modeAvailable)) {
+            const int next = curveEasingId(family, optionMode);
+            if (next != gPopup.curveEasing) {
+                gPopup.curveEasing = next;
+                edited = true;
+            }
+        }
+    }
+    y += familyHeight + s(7.0f);
+
+    const char *note = !gPopup.curveHasPrevious
+                           ? "The first key has no incoming segment."
+                           : (family == CurveEasingFamily::Linear ||
+                                      family == CurveEasingFamily::Step
+                                  ? "This easing has no IN / OUT direction."
+                                  : "IN / OUT / INOUT shape the arrival at this key.");
+    drawTextClipped(Rectangle{box.x + padding, y, innerWidth, noteHeight}, note, 9.5f,
+                    t.textDim);
+
+    const float footerY = box.y + box.height - padding - footerHeight;
+    const Rectangle deleteBox{box.x + padding, footerY, s(96.0f), footerHeight};
+    const Rectangle closeBox{box.x + box.width - padding - s(80.0f), footerY, s(80.0f),
+                             footerHeight};
+    if (button(deleteBox, "Delete key", false, gPopup.curveKeyCount > 2)) {
+        gPopup.hasCurveDeleteResult = true;
+        gPopup.kind = PopupKind::None;
+    }
+    if (button(closeBox, "Close", true)) {
+        gPopup.kind = PopupKind::None;
+    }
+
+    if (edited) gPopup.hasCurveKeyResult = true;
+    if (!justOpened && !keyboardCaptured() && IsKeyPressed(KEY_ESCAPE)) {
+        gPopup.kind = PopupKind::None;
+    }
+    if (!justOpened && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !pointIn(box, mouse)) {
+        gPopup.kind = PopupKind::None;
+    }
+    gPopup.openedThisFrame = false;
+}
+
+}  // namespace
+
 bool popupOpen() { return gPopup.kind != PopupKind::None; }
 
 void drawPopups() {
@@ -1501,6 +1824,11 @@ void drawPopups() {
     // The click that opened the popup is still "pressed" during this frame; it
     // must not immediately close it again.
     const bool justOpened = gPopup.openedThisFrame;
+
+    if (gPopup.kind == PopupKind::CurveKey) {
+        drawCurveKeyPopup(justOpened);
+        return;
+    }
 
     if (gPopup.kind == PopupKind::List) {
         const float rowHeight = s(22.0f);

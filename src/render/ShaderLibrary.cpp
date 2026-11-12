@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <regex>
 #include <sstream>
 #include <sys/stat.h>
 
@@ -485,30 +486,87 @@ std::vector<std::string> ShaderLibrary::effectNames() {
 
 std::vector<ShaderInput> ShaderLibrary::scanInputs(const std::string &source) {
     std::vector<ShaderInput> inputs;
-    auto uses = [&](const char *token) { return source.find(token) != std::string::npos; };
+    // Inspect executable source rather than comments or long identifier
+    // substrings. A commented mention must not fabricate a graph port.
+    std::string code;
+    code.reserve(source.size());
+    bool lineComment = false;
+    bool blockComment = false;
+    char quote = '\0';
+    bool escaped = false;
+    for (size_t i = 0; i < source.size(); ++i) {
+        const char c = source[i];
+        const char next = i + 1 < source.size() ? source[i + 1] : '\0';
+        if (quote != '\0') {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == quote || c == '\n') {
+                quote = '\0';
+            }
+            if (c == '\n') code.push_back(c);
+            continue;
+        }
+        if (lineComment) {
+            if (c == '\n') {
+                lineComment = false;
+                code.push_back(c);
+            }
+            continue;
+        }
+        if (blockComment) {
+            if (c == '*' && next == '/') {
+                blockComment = false;
+                ++i;
+            } else if (c == '\n') {
+                code.push_back(c);
+            }
+            continue;
+        }
+        if (c == '/' && next == '/') {
+            lineComment = true;
+            ++i;
+            continue;
+        }
+        if (c == '/' && next == '*') {
+            blockComment = true;
+            ++i;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            escaped = false;
+            continue;
+        }
+        code.push_back(c);
+    }
+    auto uses = [&](const char *token) {
+        const std::string pattern =
+            std::string("(^|[^A-Za-z0-9_])") + token + "($|[^A-Za-z0-9_])";
+        return std::regex_search(code, std::regex(pattern));
+    };
 
     // Scalar slots keep their uUser[i] numbering so links survive a shader swap.
     std::vector<int> userSlots;
-    size_t pos = 0;
-    while ((pos = source.find("uUser[", pos)) != std::string::npos) {
-        size_t cursor = pos + 6;
-        int index = 0;
-        bool digits = false;
-        while (cursor < source.size() && source[cursor] >= '0' && source[cursor] <= '9') {
-            index = index * 10 + (source[cursor] - '0');
-            digits = true;
-            ++cursor;
-        }
-        if (digits && cursor < source.size() && source[cursor] == ']' && index >= 0 && index < 8) {
+    const std::regex userPattern(R"(uUser\s*\[\s*([0-7])\s*\])");
+    for (std::sregex_iterator it(code.begin(), code.end(), userPattern), end; it != end; ++it) {
+        const int index = std::stoi((*it)[1].str());
+        if (index >= 0 && index < 8) {
             if (std::find(userSlots.begin(), userSlots.end(), index) == userSlots.end()) {
                 userSlots.push_back(index);
             }
         }
-        pos += 6;
     }
     std::sort(userSlots.begin(), userSlots.end());
 
     inputs.push_back(ShaderInput{"uPrev", "uPrev", PortType::Image});
+    const bool usesAnalysis =
+        uses("uSpectrum") || uses("uWaveform") || uses("pfSpectrum") ||
+        uses("pfSpectrumBand") || uses("pfWave") || uses("uBass") || uses("uMid") ||
+        uses("uTreble") || uses("uLevel") || uses("uOnset") || uses("uBeat");
+    if (usesAnalysis) inputs.push_back(ShaderInput{"Analysis", "", PortType::Analysis});
+    if (uses("uBeat")) inputs.push_back(ShaderInput{"Beat", "", PortType::Scalar});
     if (uses("uInput2")) inputs.push_back(ShaderInput{"uInput2", "uInput2", PortType::Image});
     for (int index : userSlots) {
         const std::string label = "uUser[" + std::to_string(index) + "]";

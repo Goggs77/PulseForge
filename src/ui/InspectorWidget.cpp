@@ -1,5 +1,5 @@
 // Inspector: parameters of the selected block, or the project settings when
-// nothing is selected. Automation curves are edited here, inside their block.
+// nothing is selected. Automation curves are edited here over their audio bed.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -19,7 +19,7 @@ namespace {
 float kRow() { return ui::s(24.0f); }
 float kGap() { return ui::s(4.0f); }
 float kLabelWidth() { return ui::s(118.0f); }
-float kCurveHeight() { return ui::s(132.0f); }
+float kCurveHeight() { return ui::s(154.0f); }
 
 // Older rows mixed logical controls with fixed screen offsets. They now follow
 // GUI scale as well as render scale so large preference scaling cannot make the
@@ -42,7 +42,7 @@ void finishInspectorScroll(UiState &state, Rectangle view, float cursorBottom) {
     const float usable = view.height - ui::s(16.0f);
     const float contentHeight = (cursorBottom + state.inspectorScroll) - top;
     const float maxScroll = std::max(0.0f, contentHeight - usable);
-    if (ui::hovered(view) && GetMouseWheelMove() != 0.0f) {
+    if (!ui::inputBlocked() && ui::hovered(view) && GetMouseWheelMove() != 0.0f) {
         state.inspectorScroll =
             std::clamp(state.inspectorScroll - GetMouseWheelMove() * ui::s(48.0f), 0.0f, maxScroll);
     }
@@ -152,17 +152,58 @@ void drawParam(UiState &state, Node &node, Param &param, Rectangle &cursor) {
             cursor.y += px(18.0f);
             const bool bipolar = node.pbool("bipolar", false);
             const double duration = state.project.effectiveDuration(state.clip.duration());
-            double playhead01 =
-                duration > 0.0 ? std::clamp(state.playhead / duration, 0.0, 1.0) : 0.0;
-            // In Slice mode the curve only covers the Start..Finish window, so
-            // the pivot follows the slice position the block published instead
-            // of the raw timeline position.
-            if (node.pbool("slice", false)) {
-                const auto it = node.runtimeState.find("pos");
-                if (it != node.runtimeState.end()) playhead01 = std::clamp(it->second, 0.0, 1.0);
+            const bool slice = node.pbool("slice", false);
+            const bool loop = node.pbool("loop", false);
+            const double sliceStart = node.pfloat("start", 0.0f);
+            const double sliceFinish = node.pfloat("finish", 10.0f);
+            double domainStart = 0.0;
+            double domainSpan = duration;
+            if (slice) {
+                domainStart = sliceStart;
+                domainSpan = sliceFinish - sliceStart;
+            } else if (loop) {
+                domainSpan = std::max(1.0e-4f, node.pfloat("loopLength", 1.0f)) * duration;
             }
+
+            double playhead01 = 0.0;
+            bool usedPublishedPosition = false;
+            if (slice || loop) {
+                const auto it = node.runtimeState.find("pos");
+                if (it != node.runtimeState.end()) {
+                    playhead01 = std::clamp(it->second, 0.0, 1.0);
+                    usedPublishedPosition = true;
+                }
+            }
+            if (!usedPublishedPosition) {
+                if (slice) {
+                    playhead01 = std::fabs(domainSpan) > 1.0e-9
+                                     ? (state.playhead - domainStart) / domainSpan
+                                     : 0.0;
+                } else if (loop) {
+                    const double loopSpan =
+                        std::max(1.0e-4, static_cast<double>(node.pfloat("loopLength", 1.0f)));
+                    const double timeline01 = std::clamp(state.playhead / duration, 0.0, 1.0);
+                    playhead01 = timeline01 / loopSpan -
+                                 std::floor(timeline01 / loopSpan);
+                } else {
+                    playhead01 = state.playhead / duration;
+                }
+                playhead01 = std::clamp(playhead01, 0.0, 1.0);
+            }
+
             const Rectangle editor{cursor.x, cursor.y, cursor.width, kCurveHeight()};
-            if (ui::curveEditor(editor, &param, bipolar, playhead01,
+            ui::CurveEditorOptions curveOptions;
+            curveOptions.bipolar = bipolar;
+            curveOptions.playhead01 = playhead01;
+            curveOptions.domainStartSeconds = domainStart;
+            curveOptions.domainSpanSeconds = domainSpan;
+            if (state.clip.valid()) {
+                curveOptions.audioClip = &state.clip;
+                curveOptions.audioStartSeconds =
+                    state.project.audioTimeAt(domainStart, state.clip.duration());
+                curveOptions.audioSpanSeconds = domainSpan;
+            }
+            if (ui::curveEditor(editor, &param, curveOptions,
                                 ui::widgetId(node.id, param.key.c_str()))) {
                 state.project.dirty = true;
             }

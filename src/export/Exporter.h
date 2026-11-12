@@ -21,12 +21,19 @@ struct ExportRequest {
 struct ExportProgress {
     int frame = 0;
     int frameCount = 0;
+    long long audioSample = 0;
+    long long audioSampleCount = 0;
     double videoTime = 0.0;
     double elapsed = 0.0;
     double remaining = 0.0;
     double renderMs = 0.0;
+    double captureMs = 0.0;
+    double readbackMs = 0.0;
+    double pipeWriteMs = 0.0;
+    double callbackMs = 0.0;
     double encodeMs = 0.0;
     double fps = 0.0;
+    double samplesPerSecond = 0.0;
     std::string status;
 };
 
@@ -52,9 +59,17 @@ public:
                                                  bool copyAudio = false, double audioSeek = -1.0,
                                                  bool muteAudio = false);
     static std::string describeCommand(const std::vector<std::string> &arguments);
+    // One source of truth for the progress label shown by both the export modal
+    // and regression tests. Audio pre-pass progress is measured in samples, not
+    // video frames.
+    static std::string progressText(const ExportProgress &progress);
 
     // Classifies the Audio Output wiring without rendering anything.
     static AudioRoute audioRoute(const Project &project);
+    // Channel count implied by the Audio Output source chain (DAC ports,
+    // Dynamics input, or imported media). Used to configure the live monitor
+    // before the first processed buffer exists.
+    static int audioOutputChannels(const Project &project);
 
     // Drops every node's rendered audio buffer. A buffer is only valid for the
     // pass that filled it: an offline pass leaves whole-track buffers whose

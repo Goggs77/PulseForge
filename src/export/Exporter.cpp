@@ -1,6 +1,8 @@
 #include "export/Exporter.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +18,35 @@
 namespace pf {
 
 namespace {
+
+struct TemporaryPath {
+    std::filesystem::path path;
+    ~TemporaryPath() {
+        if (path.empty()) return;
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+};
+
+struct RendererFeedbackGuard {
+    Renderer &renderer;
+    explicit RendererFeedbackGuard(Renderer &target) : renderer(target) {
+        renderer.resetPersistent();
+    }
+    ~RendererFeedbackGuard() { renderer.resetPersistent(); }
+};
+
+std::filesystem::path uniqueTemporaryPath(const char *stem, const char *extension) {
+    static std::atomic<unsigned long long> sequence{0};
+    const auto ticks = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    const auto id = ++sequence;
+    std::error_code error;
+    const std::filesystem::path directory = std::filesystem::temp_directory_path(error);
+    if (error) return {};
+    return directory /
+           (std::string("pulseforge_") + stem + "_" + std::to_string(ticks) + "_" +
+            std::to_string(id) + "." + extension);
+}
 
 // Returns the node feeding the project's Audio Output: 0 when the graph has no
 // Audio Output block, -1 when the block exists but nothing is wired into it.
@@ -127,7 +158,8 @@ std::vector<std::string> Exporter::buildCommand(const Project &project,
     // ---- audio ---------------------------------------------------------------
     const bool hasAudio = !muteAudio && !audioPath.empty();
     if (hasAudio) {
-        const double seek = audioSeek >= 0.0 ? audioSeek : project.video.trimStart;
+        const double seek =
+            audioSeek >= 0.0 ? audioSeek : project.video.trimStart + request.startTime;
         if (seek > 0.0) {
             char buffer[32];
             std::snprintf(buffer, sizeof(buffer), "%.6f", seek);
@@ -235,13 +267,20 @@ std::vector<std::string> Exporter::buildCommand(const Project &project,
                                                                  : 48000);
             args.push_back("-ar");
             args.push_back(std::to_string(audioRate));
-            // Pad with silence instead of cutting the video: `-shortest` alone
-            // stops the muxer at the end of a short track, which closes the
-            // raw-video pipe while frames are still being written.
+            // Pad to the exact output duration. An unbounded `apad` combined
+            // with `-shortest` lets ffmpeg retain a very large interleaving
+            // queue while the raw-video stdin producer runs ahead of NVENC.
+            char paddedDuration[32];
+            std::snprintf(paddedDuration, sizeof(paddedDuration), "apad=whole_dur=%.6f",
+                          frameCount / std::max(1.0, project.video.fps));
             args.push_back("-af");
-            args.push_back("apad");
+            args.push_back(paddedDuration);
         }
-        args.push_back("-shortest");
+        char outputDuration[32];
+        std::snprintf(outputDuration, sizeof(outputDuration), "%.6f",
+                      frameCount / std::max(1.0, project.video.fps));
+        args.push_back("-t");
+        args.push_back(outputDuration);
     } else {
         args.push_back("-an");
     }
@@ -266,6 +305,25 @@ std::string Exporter::describeCommand(const std::vector<std::string> &arguments)
         }
     }
     return line;
+}
+
+std::string Exporter::progressText(const ExportProgress &progress) {
+    char text[240];
+    if (progress.status == "audio") {
+        std::snprintf(
+            text, sizeof(text), "audio  %.2f sps  -  eta %.2f s  -  %lld/%lld samples",
+            progress.samplesPerSecond, std::max(0.0, progress.remaining),
+            progress.audioSample, progress.audioSampleCount);
+    } else {
+        std::snprintf(
+            text, sizeof(text),
+            "frame %d/%d  -  %.1f fps  -  eta %.0f s  -  render %.1f / read %.1f / "
+            "pipe %.1f / ui %.1f ms",
+            progress.frame, progress.frameCount, progress.fps,
+            std::max(0.0, progress.remaining), progress.renderMs, progress.readbackMs,
+            progress.pipeWriteMs, progress.callbackMs);
+    }
+    return text;
 }
 
 // Walks one DAC input back towards the ADC, allowing only transparent blocks
@@ -342,6 +400,26 @@ AudioRoute Exporter::audioRoute(const Project &project) {
     return AudioRoute::Processed;
 }
 
+int Exporter::audioOutputChannels(const Project &project) {
+    int sourceId = audioOutputSource(project.graph);
+    std::vector<int> visited;
+    const Node *source = sourceId > 0 ? project.graph.find(sourceId) : nullptr;
+    for (int depth = 0; source && depth < 64; ++depth) {
+        if (std::find(visited.begin(), visited.end(), source->id) != visited.end()) break;
+        visited.push_back(source->id);
+        if (source->kind == "dsp.dac") {
+            return std::clamp(static_cast<int>(source->inputPorts().size()), 1, 8);
+        }
+        if (source->kind == "src.audio") {
+            return std::clamp(project.audio.channels > 0 ? project.audio.channels : 1, 1, 8);
+        }
+        if (source->kind != "dsp.dynamics") break;
+        const Link *link = project.graph.findInputLink(source->id, 0);
+        source = link ? project.graph.find(link->fromNode) : nullptr;
+    }
+    return 2;
+}
+
 void Exporter::resetRenderedAudio(Graph &graph) {
     for (Node &node : graph.nodes) {
         node.audioRenderOutput.reset();
@@ -369,25 +447,25 @@ bool Exporter::renderOutputAudio(Project &project, const AudioPtr &audio,
     const double span = std::max(1e-3, end - start);
     const double fps = std::max(1.0, project.video.fps);
     const int frameCount = std::max(1, static_cast<int>(std::ceil(span * fps)));
+    const int progressRate = audio ? std::max(1, audio->sampleRate) : 48000;
+    const long long audioSampleCount = std::max<long long>(
+        0, std::llround((project.video.trimStart + start + frameCount / fps) *
+                        progressRate) -
+               std::llround((project.video.trimStart + start) * progressRate));
+    long long processedAudioSamples = 0;
+    const double audioPassStart = GetTime();
     const auto audioTimeFor = [&](double videoTime) {
-        const double wanted = project.video.trimStart + videoTime;
-        return audioDuration > 0.0 ? std::min(audioDuration, wanted) : wanted;
+        // Do not clamp at the media end. An audio-rate graph must keep advancing
+        // past EOF so every exported frame receives a silent, correctly placed
+        // window instead of repeating the final sample or producing a short track.
+        return project.video.trimStart + videoTime;
     };
 
-    // The pass always starts from empty buffers so a re-render (the monitor
-    // after a parameter change, an export after playback) cannot reuse stale
-    // samples.
+    // The pass starts from a clean signal state so preview history, Trigger
+    // edges, Ringbuffer contents, filters, counters and meter ballistics cannot
+    // affect the exported track.
     for (Node &node : project.graph.nodes) {
-        node.audioRenderOutput.reset();
-        node.audioRenderStart = -1;
-        node.audioRenderFrames = 0;
-        node.audioRenderKey.clear();
-    }
-    std::vector<std::pair<int, std::unordered_map<std::string, double>>> savedState;
-    savedState.reserve(project.graph.nodes.size());
-    for (Node &node : project.graph.nodes) {
-        savedState.emplace_back(node.id, node.runtimeState);
-        node.runtimeState.clear();
+        node.resetSignalState();
     }
 
     EvalContext ctx;
@@ -404,40 +482,100 @@ bool Exporter::renderOutputAudio(Project &project, const AudioPtr &audio,
         ctx.time = videoTime;
         ctx.frame = frame;
         ctx.audioTime = audioTimeFor(videoTime);
-        project.graph.evaluate(ctx);
+        if (!project.graph.evaluate(ctx)) {
+            if (error) *error = project.graph.lastError;
+            return false;
+        }
+        const long long windowStart =
+            std::llround(audioTimeFor(videoTime) * progressRate);
+        const long long windowEnd =
+            std::llround(audioTimeFor(videoTime + 1.0 / fps) * progressRate);
+        processedAudioSamples += std::max<long long>(0, windowEnd - windowStart);
         if (shouldCancel && shouldCancel()) {
             cancelled = true;
             break;
         }
-        if (onProgress && frame % 32 == 0) {
+        if (onProgress && (frame % 32 == 0 || frame + 1 == frameCount)) {
             ExportProgress progress;
             progress.frame = frame;
             progress.frameCount = frameCount;
+            progress.audioSample = processedAudioSamples;
+            progress.audioSampleCount = audioSampleCount;
             progress.videoTime = videoTime;
+            progress.elapsed = GetTime() - audioPassStart;
+            progress.samplesPerSecond =
+                progress.elapsed > 0.0 ? processedAudioSamples / progress.elapsed : 0.0;
+            progress.remaining =
+                progress.samplesPerSecond > 0.0
+                    ? std::max<long long>(0, audioSampleCount - processedAudioSamples) /
+                          progress.samplesPerSecond
+                    : 0.0;
             progress.status = "audio";
             onProgress(progress);
         }
     }
 
+    const int channels = std::max(1, audioOutputChannels(project));
+    int sampleRate = audio ? audio->sampleRate : 48000;
     const Node *sink = project.graph.find(sourceId);
-    AudioPtr result = sink ? sink->audioRenderOutput : nullptr;
-    // The render pass needs the pre-pass modulation state; the rendered audio
-    // buffers stay so the video pass can reuse them.
-    for (const auto &entry : savedState) {
-        if (Node *node = project.graph.find(entry.first)) node->runtimeState = entry.second;
+    if (sink && sink->audioRenderOutput && sink->audioRenderOutput->sampleRate > 0) {
+        sampleRate = sink->audioRenderOutput->sampleRate;
+    }
+    sampleRate = std::max(8000, sampleRate);
+    long long firstFrame = -1;
+    long long lastFrame = -1;
+    std::vector<float> renderedSamples;
+    for (int frame = 0; frame < frameCount; ++frame) {
+        const double videoTime = start + static_cast<double>(frame) / fps;
+        const long long windowStart =
+            std::llround((project.video.trimStart + videoTime) * sampleRate);
+        const long long windowEnd =
+            std::llround((project.video.trimStart + videoTime + 1.0 / fps) * sampleRate);
+        if (firstFrame < 0) firstFrame = windowStart;
+        lastFrame = std::max(lastFrame, windowEnd);
+        const long long neededFrames = std::max<long long>(0, lastFrame - firstFrame);
+        renderedSamples.resize(static_cast<size_t>(neededFrames) * channels, 0.0f);
+
+        const AudioBuffer *window =
+            sink && sink->audioRenderOutput ? sink->audioRenderOutput.get() : nullptr;
+        if (!window || window->samples.empty()) continue;
+        const int windowChannels = std::max(1, window->channels);
+        const long long localStart = windowStart - window->startFrame;
+        for (long long offset = 0; offset < windowEnd - windowStart; ++offset) {
+            const long long local = localStart + offset;
+            if (local < 0 || local >= window->frameCount) continue;
+            const size_t targetBase =
+                static_cast<size_t>(windowStart - firstFrame + offset) * channels;
+            const size_t sourceBase =
+                static_cast<size_t>(local) * static_cast<size_t>(windowChannels);
+            for (int channel = 0; channel < channels; ++channel) {
+                const size_t sourceIndex =
+                    sourceBase + std::min(channel, windowChannels - 1);
+                if (sourceIndex < window->samples.size()) {
+                    renderedSamples[targetBase + static_cast<size_t>(channel)] =
+                        window->samples[sourceIndex];
+                }
+            }
+        }
     }
     if (cancelled) {
         if (error) *error = "export cancelled";
         return false;
     }
-    if (!result || result->frameCount <= 0) {
+    if (firstFrame < 0 || lastFrame <= firstFrame || renderedSamples.empty()) {
         if (error) *error = "the Audio Output produced no audio";
         return false;
     }
-    // `result` keeps the track alive; the nodes must not hold whole-track
+    auto assembled = std::make_shared<AudioBuffer>();
+    assembled->channels = channels;
+    assembled->sampleRate = sampleRate;
+    assembled->startFrame = firstFrame;
+    assembled->samples = std::move(renderedSamples);
+    assembled->frameCount = lastFrame - firstFrame;
+    // The assembled track owns its samples; the nodes must not keep whole-track
     // buffers into the next preview pass.
     resetRenderedAudio(project.graph);
-    if (rendered) *rendered = std::move(result);
+    if (rendered) *rendered = std::move(assembled);
     return true;
 }
 
@@ -457,8 +595,7 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
     // With no decoded media the graph can still synthesise a track (DAC), so
     // the audio clock follows the video clock instead of being pinned to 0.
     const auto audioTimeFor = [&](double videoTime) {
-        const double wanted = project.video.trimStart + videoTime;
-        return audioDuration > 0.0 ? std::min(audioDuration, wanted) : wanted;
+        return project.video.trimStart + videoTime;
     };
 
     if (project.output.container.empty()) {
@@ -470,22 +607,25 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
         return false;
     }
 
+    // Rendering is destructive to DSP state and rendered buffers. Keep the
+    // editor's graph untouched by exporting from an isolated copy.
+    Project renderProject = project;
+    RendererFeedbackGuard rendererFeedback(renderer);
+
     // Media the importer converted to AAC lives in memory; ffmpeg wants a file,
     // so it is written to a temporary path for the duration of the export.
     std::string audioPath = project.audio.path;
-    std::string tempAudioPath;
+    TemporaryPath tempAudio;
     bool copyAudio = false;
     if (embeddedAudio && !embeddedAudio->empty() && containerAcceptsAac(project.output.container)) {
-        std::error_code pathError;
-        const std::filesystem::path tempDir = std::filesystem::temp_directory_path(pathError);
-        if (!pathError) {
-            tempAudioPath = (tempDir / "pulseforge_import_audio.aac").string();
-            std::ofstream file(tempAudioPath, std::ios::binary | std::ios::trunc);
+        tempAudio.path = uniqueTemporaryPath("import_audio", "aac");
+        if (!tempAudio.path.empty()) {
+            std::ofstream file(tempAudio.path, std::ios::binary | std::ios::trunc);
             if (file) {
                 file.write(reinterpret_cast<const char *>(embeddedAudio->data()),
                            static_cast<std::streamsize>(embeddedAudio->size()));
                 file.close();
-                audioPath = tempAudioPath;
+                audioPath = tempAudio.path.string();
                 // Copying only works while the track covers the video: a shorter
                 // one would cut the render off early. The stream rate has to be
                 // the project's rate too, otherwise it gets re-encoded.
@@ -503,7 +643,7 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
     // the Audio Source keeps the original file and its matched encoder; anything
     // else (Dynamics, DAC, a processed chain) is rendered by the graph. No Audio
     // Output, or an unconnected one, means a silent export.
-    const AudioRoute route = audioRoute(project);
+    const AudioRoute route = audioRoute(renderProject);
     if (route != AudioRoute::Source) {
         audioPath.clear();
         copyAudio = false;
@@ -511,7 +651,7 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
     // A dry export still starts with empty DSP buffers so the video pass cannot
     // reuse windows left behind by preview playback; renderOutputAudio clears
     // them itself for the processed route.
-    for (Node &node : project.graph.nodes) {
+    for (Node &node : renderProject.graph.nodes) {
         node.audioRenderOutput.reset();
         node.audioRenderStart = -1;
         node.audioRenderFrames = 0;
@@ -523,37 +663,30 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
     // the graph is evaluated once up front with the renderer detached. The
     // rendered buffer is written to a temporary float WAV; the video pass below
     // reuses the same node buffers.
-    std::string processedAudioPath;
+    TemporaryPath processedAudio;
     double audioSeek = -1.0;
     if (route == AudioRoute::Processed) {
-        std::error_code pathError;
-        const std::filesystem::path tempDir = std::filesystem::temp_directory_path(pathError);
-        if (pathError) {
-            if (!tempAudioPath.empty()) std::filesystem::remove(tempAudioPath);
-            if (error) *error = "could not locate a temporary directory for the rendered audio";
-            return false;
-        }
         AudioPtr rendered;
         std::string renderError;
-        if (!renderOutputAudio(project, audio, analysis, start, end, onProgress, shouldCancel,
+        if (!renderOutputAudio(renderProject, audio, analysis, start, end, onProgress, shouldCancel,
                                &rendered, &renderError)) {
-            if (!tempAudioPath.empty()) std::filesystem::remove(tempAudioPath);
             if (error) *error = renderError;
             return false;
         }
-        const std::filesystem::path tempPath = tempDir / "pulseforge_graph_audio.wav";
+        processedAudio.path = uniqueTemporaryPath("graph_audio", "wav");
+        if (processedAudio.path.empty()) {
+            if (error) *error = "could not locate a temporary directory for the rendered audio";
+            return false;
+        }
         std::string wavError;
-        if (!writeFloatWav(tempPath, *rendered, 0, rendered->frameCount, &wavError)) {
-            std::filesystem::remove(tempPath);
-            if (!tempAudioPath.empty()) std::filesystem::remove(tempAudioPath);
+        if (!writeFloatWav(processedAudio.path, *rendered, 0, rendered->frameCount, &wavError)) {
             if (error) {
                 *error = "the Audio Output produced no audio";
                 if (!wavError.empty()) *error += ": " + wavError;
             }
             return false;
         }
-        processedAudioPath = tempPath.string();
-        audioPath = processedAudioPath;
+        audioPath = processedAudio.path.string();
         copyAudio = false;
         audioSeek = 0.0;  // the rendered clip already starts at the export offset
     }
@@ -564,22 +697,33 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
     std::string startError;
     if (!encoder.start(arguments, &startError)) {
         if (error) *error = "could not start ffmpeg: " + startError;
-        if (!tempAudioPath.empty()) std::filesystem::remove(tempAudioPath);
-        if (!processedAudioPath.empty()) std::filesystem::remove(processedAudioPath);
         return false;
     }
+    // The audio pre-pass is complete. Reset the isolated graph again before the
+    // video pass so visual/DSP state starts from the export range rather than
+    // from the final sample of the audio pre-pass.
+    for (Node &node : renderProject.graph.nodes) node.resetSignalState();
     FrameReadback readback;
     EvalContext ctx;
-    ctx.width = project.video.width;
-    ctx.height = project.video.height;
+    ctx.width = renderProject.video.width;
+    ctx.height = renderProject.video.height;
     ctx.fps = static_cast<float>(fps);
     ctx.duration = totalDuration;
     ctx.offline = true;
     ctx.audio = audio;
     ctx.analysis = analysis;
+    // The soundtrack was either muxed from the source or rendered by the audio
+    // pre-pass above. ADC/DAC branches that cannot reach Video Output do not
+    // need to run a second time merely to produce throwaway buffers.
+    ctx.audioOutputAlreadyRendered = true;
 
     const double wallStart = GetTime();
     double totalRenderMs = 0.0;
+    double totalCaptureMs = 0.0;
+    double totalReadbackMs = 0.0;
+    double totalPipeWriteMs = 0.0;
+    double totalCallbackMs = 0.0;
+    double lastCallbackMs = 0.0;
     double totalEncodeMs = 0.0;
     bool ok = true;
     std::string failure;
@@ -591,17 +735,25 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
         ctx.audioTime = audioTimeFor(videoTime);
 
         std::string renderError;
-        ImageBufferPtr image = renderer.renderFrame(project.graph, ctx, &renderError);
+        ImageBufferPtr image = renderer.renderFrame(renderProject.graph, ctx, &renderError);
         totalRenderMs += renderer.stats().frameMs;
         if (!image) {
             ok = false;
             failure = renderError.empty() ? "the pipeline produced no image" : renderError;
             break;
         }
+        const double captureStart = GetTime();
         readback.capture(image->texture);
+        const double captureMs = (GetTime() - captureStart) * 1000.0;
+        totalCaptureMs += captureMs;
 
+        double readbackMs = 0.0;
+        double pipeWriteMs = 0.0;
         if (frame > 0) {
+            const double readbackStart = GetTime();
             if (const unsigned char *pixels = readback.fetch()) {
+                readbackMs = (GetTime() - readbackStart) * 1000.0;
+                totalReadbackMs += readbackMs;
                 const double encodeStart = GetTime();
                 if (!encoder.write(pixels, readback.byteSize())) {
                     ok = false;
@@ -615,8 +767,12 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
                               std::to_string(exitCode) + ")" +
                               (detail.empty() ? std::string() : ": " + detail);
                 }
-                totalEncodeMs += (GetTime() - encodeStart) * 1000.0;
+                pipeWriteMs = (GetTime() - encodeStart) * 1000.0;
+                totalPipeWriteMs += pipeWriteMs;
+                totalEncodeMs += pipeWriteMs;
                 readback.release();
+            } else {
+                totalReadbackMs += (GetTime() - readbackStart) * 1000.0;
             }
             if (!ok) break;
         }
@@ -628,12 +784,19 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
             progress.videoTime = videoTime;
             progress.elapsed = GetTime() - wallStart;
             progress.renderMs = renderer.stats().frameMs;
+            progress.captureMs = captureMs;
+            progress.readbackMs = readbackMs;
+            progress.pipeWriteMs = pipeWriteMs;
+            progress.callbackMs = lastCallbackMs;
             progress.encodeMs = totalEncodeMs / std::max(1, frame);
             progress.fps = progress.elapsed > 0.0 ? (frame + 1) / progress.elapsed : 0.0;
             const double perFrame = progress.elapsed / std::max(1, frame + 1);
             progress.remaining = perFrame * (frameCount - frame - 1);
             progress.status = "encoding";
+            const double callbackStart = GetTime();
             onProgress(progress);
+            lastCallbackMs = (GetTime() - callbackStart) * 1000.0;
+            totalCallbackMs += lastCallbackMs;
         }
         if (shouldCancel && shouldCancel()) {
             ok = false;
@@ -659,13 +822,17 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
     readback.release();
     readback.shutdown();
     encoder.closeStdin();
-    encoder.wait();
-    if (!tempAudioPath.empty()) std::filesystem::remove(tempAudioPath);
-    if (!processedAudioPath.empty()) std::filesystem::remove(processedAudioPath);
-    if (ok && !encoder.stderrText().empty()) {
-        // Warnings only: ffmpeg returned success.
+    int exitCode = 0;
+    const bool encoderOk = encoder.wait(&exitCode);
+    if (ok && !encoderOk) {
+        ok = false;
+        const std::string detail = encoder.stderrText();
+        failure = "ffmpeg failed during finalization (exit code " + std::to_string(exitCode) + ")" +
+                  (detail.empty() ? std::string() : ": " + detail);
     }
     if (!ok) {
+        std::error_code ignored;
+        std::filesystem::remove(request.outputPath, ignored);
         if (error) *error = failure;
         return false;
     }
@@ -680,15 +847,14 @@ bool Exporter::run(Renderer &renderer, Project &project, const ExportRequest &re
         progress.elapsed = GetTime() - wallStart;
         progress.fps = progress.elapsed > 0.0 ? frameCount / progress.elapsed : 0.0;
         progress.renderMs = totalRenderMs / std::max(1, frameCount);
+        progress.captureMs = totalCaptureMs / std::max(1, frameCount);
+        progress.readbackMs = totalReadbackMs / std::max(1, frameCount);
+        progress.pipeWriteMs = totalPipeWriteMs / std::max(1, frameCount);
+        progress.callbackMs = totalCallbackMs / std::max(1, frameCount);
         progress.encodeMs = totalEncodeMs / std::max(1, frameCount);
         progress.status = "done";
         onProgress(progress);
     }
-    // The export's passes left every node holding a buffer that spans the whole
-    // track; the preview's reuse check would accept those stale windows and the
-    // monitor would never be handed a new sample again - the app went silent
-    // after an export. Playback now starts from fresh windows.
-    resetRenderedAudio(project.graph);
     return true;
 }
 

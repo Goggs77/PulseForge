@@ -1,13 +1,13 @@
 // Editor state shared by the panels, plus the application entry point.
 #pragma once
 
-#include <atomic>
 #include <functional>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "core/AsyncJob.h"
+#include "core/EvaluationCache.h"
 #include "core/Preferences.h"
 #include "core/Project.h"
 #include "dsp/AudioClip.h"
@@ -64,6 +64,10 @@ struct UiState {
     AnalysisPtr analysis;
     ImageBufferPtr previewImage;
     EvalContext frameContext;
+    // The graph/sample loop is evaluated once per project frame. Repeated
+    // display ticks reuse the rendered image unless a serialized graph setting
+    // or media source changed.
+    EvaluationCache previewEvaluation;
 
     // transport
     bool playing = false;
@@ -95,7 +99,7 @@ struct UiState {
     // Mouse offset from the handle at the moment of the grab, so clicking a
     // handle does not nudge it.
     float sliceDragGrab = 0.0f;
-    // Vertical scroll of the timeline's slice lanes when they do not all fit.
+    // Vertical scroll of the timeline's automation lanes when they do not all fit.
     float timelineScroll = 0.0f;
     // Video frame the Self Reference capture was last taken for, so the mirror
     // updates once per video frame instead of once per drawn display frame.
@@ -115,12 +119,9 @@ struct UiState {
 
     // Background audio loading ("Async audio loading" preference). The graph is
     // live immediately; the worker only produces the decoded clip, its analysis
-    // and the derived values, and the main thread adopts them once `finished` is
-    // set (see pollAudioLoad in App.cpp). `audioLoading` greys the timeline and
-    // the preview out while it runs.
-    struct AudioLoadTask {
-        std::thread worker;
-        std::atomic<bool> finished{false};
+    // and the derived values, and the main thread adopts them once ready (see
+    // pollAudioLoad in App.cpp). `audioLoading` greys the timeline and preview.
+    struct AudioLoadResult {
         AudioPtr buffer;
         AnalysisPtr analysis;
         std::vector<float> overviewMin;
@@ -128,21 +129,19 @@ struct UiState {
         float peak = 0.0f;
         std::string path;
         std::string error;
+    };
+    struct AudioLoadTask {
+        AsyncJob<AudioLoadResult> job;
+        // Replacing media keeps the previous clip and project metadata when the
+        // candidate decode fails. Opening a project clears any previous clip.
+        bool preserveCurrentOnError = false;
         // Runs on the main thread once the clip has been adopted.
         std::function<void(UiState &)> onDone;
 
-        // Clears the task for reuse; the caller joins `worker` first (an atomic
-        // is not movable, so the task cannot be reassigned wholesale).
+        // Clears main-thread metadata. The job itself is abandoned or consumed
+        // separately so replacing a load never waits for the old decode.
         void reset() {
-            worker = std::thread{};
-            finished.store(false, std::memory_order_relaxed);
-            buffer.reset();
-            analysis.reset();
-            overviewMin.clear();
-            overviewMax.clear();
-            peak = 0.0f;
-            path.clear();
-            error.clear();
+            preserveCurrentOnError = false;
             onDone = nullptr;
         }
     };
@@ -245,6 +244,9 @@ void deleteSelectedNode(UiState &state);
 // in-progress edit so its state cannot leak into another block's widgets.
 void selectNode(UiState &state, int nodeId);
 void addNodeFromKind(UiState &state, const std::string &kind);
+// Clears every block's runtime memory, trigger history and rendered DSP state.
+// Serialized parameters and the project's dirty flag are deliberately preserved.
+void resetAllBlockState(UiState &state);
 void showMessage(UiState &state, const std::string &title, const std::string &text, bool error);
 // Reminder with Continue/Cancel; `onConfirm` runs when the user continues.
 void showConfirm(UiState &state, const std::string &title, const std::string &text, bool error,

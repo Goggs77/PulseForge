@@ -1,6 +1,7 @@
 #include "core/Port.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace pf {
 
@@ -16,6 +17,7 @@ const char *portTypeName(PortType type) {
         case PortType::Vec3: return "Vector3";
         case PortType::Vec4: return "Vector4";
         case PortType::Matrix: return "Matrix";
+        case PortType::Trigger: return "Trigger";
         default: return "None";
     }
 }
@@ -32,12 +34,17 @@ Color portTypeColor(PortType type) {
         case PortType::Vec3: return Color{150, 200, 246, 255};
         case PortType::Vec4: return Color{186, 178, 250, 255};
         case PortType::Matrix: return Color{246, 206, 140, 255};
+        case PortType::Trigger: return Color{255, 203, 92, 255};
         default: return GRAY;
     }
 }
 
 Value convertValue(const Value &source, PortType target) {
     if (source.type == target) return source;
+    if (isScalarLikePort(source.type) && isScalarLikePort(target)) {
+        // Trigger is represented by the same scalar payload internally.
+        return Value::makeScalar(source.scalar);
+    }
     if (target == PortType::Vec3 && source.type == PortType::Vec2) {
         return Value::makeVec3(Vector3{source.vec2.x, source.vec2.y, 0.0f});
     }
@@ -251,29 +258,164 @@ Param makeMatrixParam(const std::string &key, const std::string &label, int size
     return p;
 }
 
+namespace {
+
+float easeInOutQuad(float t) {
+    return t < 0.5f ? 2.0f * t * t : 1.0f - std::pow(-2.0f * t + 2.0f, 2.0f) * 0.5f;
+}
+
+float easeInOutCubic(float t) {
+    // Keep the historical Smooth easing bit-exact for old project files.
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float easeSpringOut(float t) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    constexpr float c4 = 6.28318530718f / 3.0f;
+    float value = std::pow(2.0f, -10.0f * t) *
+                      std::sin((t * 10.0f - 0.75f) * c4) +
+                  1.0f;
+    // Reflect overshoot back below the target. The motion still visibly bounces,
+    // but a unipolar automation never exceeds 1 or drives a scalar below 0.
+    if (value > 1.0f) value = 2.0f - value;
+    return std::clamp(value, 0.0f, 1.0f);
+}
+
+float easeSpringIn(float t) { return 1.0f - easeSpringOut(1.0f - t); }
+float easeSpringInOut(float t) {
+    return t < 0.5f ? 0.5f * easeSpringIn(t * 2.0f)
+                    : 0.5f * easeSpringOut(t * 2.0f - 1.0f) + 0.5f;
+}
+
+float easedFraction(int easing, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    switch (normalizeCurveEasing(easing)) {
+        case 1: return t * t;                                      // quadratic in
+        case 2: return 1.0f - (1.0f - t) * (1.0f - t);            // quadratic out
+        case 3: return easeInOutCubic(t);                          // cubic in/out
+        case 4: return 0.0f;                                       // step
+        case 5: return easeInOutQuad(t);                           // quadratic in/out
+        case 6: return t * t * t;                                  // cubic in
+        case 7: return 1.0f - std::pow(1.0f - t, 3.0f);           // cubic out
+        case 8: return 1.0f - std::cos(t * 1.57079632679f);        // sine in
+        case 9: return std::sin(t * 1.57079632679f);               // sine out
+        case 10: return -(std::cos(3.14159265359f * t) - 1.0f) * 0.5f;  // sine in/out
+        case 11:
+            return t <= 0.0f ? 0.0f : std::pow(2.0f, 10.0f * t - 10.0f);
+        case 12:
+            return t >= 1.0f ? 1.0f : 1.0f - std::pow(2.0f, -10.0f * t);
+        case 13:
+            if (t <= 0.0f) return 0.0f;
+            if (t >= 1.0f) return 1.0f;
+            return t < 0.5f ? std::pow(2.0f, 20.0f * t - 10.0f) * 0.5f
+                            : (2.0f - std::pow(2.0f, -20.0f * t + 10.0f)) * 0.5f;
+        case 14: return easeSpringIn(t);
+        case 15: return easeSpringOut(t);
+        case 16: return easeSpringInOut(t);
+        default: return t;
+    }
+}
+
+}  // namespace
+
+int curveEasingId(CurveEasingFamily family, CurveEasingMode mode) {
+    switch (family) {
+        case CurveEasingFamily::Linear: return 0;
+        case CurveEasingFamily::Step: return 4;
+        case CurveEasingFamily::Quadratic:
+            return mode == CurveEasingMode::In ? 1 : (mode == CurveEasingMode::Out ? 2 : 5);
+        case CurveEasingFamily::Cubic:
+            return mode == CurveEasingMode::In ? 6 : (mode == CurveEasingMode::Out ? 7 : 3);
+        case CurveEasingFamily::Sine:
+            return mode == CurveEasingMode::In ? 8 : (mode == CurveEasingMode::Out ? 9 : 10);
+        case CurveEasingFamily::Exponential:
+            return mode == CurveEasingMode::In ? 11 : (mode == CurveEasingMode::Out ? 12 : 13);
+        case CurveEasingFamily::Spring:
+            return mode == CurveEasingMode::In ? 14 : (mode == CurveEasingMode::Out ? 15 : 16);
+    }
+    return 0;
+}
+
+CurveEasingFamily curveEasingFamily(int easing) {
+    switch (normalizeCurveEasing(easing)) {
+        case 1:
+        case 2:
+        case 5: return CurveEasingFamily::Quadratic;
+        case 3:
+        case 6:
+        case 7: return CurveEasingFamily::Cubic;
+        case 8:
+        case 9:
+        case 10: return CurveEasingFamily::Sine;
+        case 11:
+        case 12:
+        case 13: return CurveEasingFamily::Exponential;
+        case 14:
+        case 15:
+        case 16: return CurveEasingFamily::Spring;
+        case 4: return CurveEasingFamily::Step;
+        default: return CurveEasingFamily::Linear;
+    }
+}
+
+CurveEasingMode curveEasingMode(int easing) {
+    switch (normalizeCurveEasing(easing)) {
+        case 1:
+        case 6:
+        case 8:
+        case 11:
+        case 14: return CurveEasingMode::In;
+        case 2:
+        case 7:
+        case 9:
+        case 12:
+        case 15: return CurveEasingMode::Out;
+        default: return CurveEasingMode::InOut;
+    }
+}
+
+const char *curveEasingFamilyName(CurveEasingFamily family) {
+    switch (family) {
+        case CurveEasingFamily::Linear: return "Linear";
+        case CurveEasingFamily::Quadratic: return "Quadratic";
+        case CurveEasingFamily::Cubic: return "Cubic";
+        case CurveEasingFamily::Sine: return "Sine";
+        case CurveEasingFamily::Exponential: return "Exponential";
+        case CurveEasingFamily::Spring: return "Spring";
+        case CurveEasingFamily::Step: return "Step";
+    }
+    return "Linear";
+}
+
+const char *curveEasingModeName(CurveEasingMode mode) {
+    switch (mode) {
+        case CurveEasingMode::In: return "IN";
+        case CurveEasingMode::Out: return "OUT";
+        case CurveEasingMode::InOut: return "INOUT";
+    }
+    return "INOUT";
+}
+
+int normalizeCurveEasing(int easing) { return easing >= 0 && easing <= 16 ? easing : 0; }
+
 float Param::evalCurve(double time) const {
     if (keys.empty()) return value;
     if (keys.size() == 1) return keys.front().value;
     if (time <= keys.front().time) return keys.front().value;
     if (time >= keys.back().time) return keys.back().value;
-    for (size_t i = 1; i < keys.size(); ++i) {
-        if (time <= keys[i].time) {
-            const Keyframe &a = keys[i - 1];
-            const Keyframe &b = keys[i];
-            const double span = b.time - a.time;
-            if (span <= 1e-9) return b.value;
-            const float t = static_cast<float>((time - a.time) / span);
-            // Easing ids: 0 linear, 1 ease-in, 2 ease-out, 3 smooth, 4 step
-            switch (b.easing) {
-                case 1: return lerp(a.value, b.value, t * t);
-                case 2: return lerp(a.value, b.value, 1.0f - (1.0f - t) * (1.0f - t));
-                case 3: return lerp(a.value, b.value, t * t * (3.0f - 2.0f * t));
-                case 4: return a.value;
-                default: return lerp(a.value, b.value, t);
-            }
-        }
-    }
-    return keys.back().value;
+    // Audio-rate Automation evaluates this several times per key per sample.
+    // Loading normalizes ordering; the search keeps that path logarithmic.
+    const auto it = std::lower_bound(
+        keys.begin() + 1, keys.end(), time,
+        [](const Keyframe &key, double moment) { return key.time < moment; });
+    const size_t index = static_cast<size_t>(it - keys.begin());
+    const Keyframe &a = keys[index - 1];
+    const Keyframe &b = keys[index];
+    const double span = b.time - a.time;
+    if (span <= 1e-9) return b.value;
+    const float t = static_cast<float>((time - a.time) / span);
+    return lerp(a.value, b.value, easedFraction(b.easing, t));
 }
 
 CurveKeyBounds curveKeyBounds(const Param &curve, size_t index) {
@@ -285,6 +427,19 @@ CurveKeyBounds curveKeyBounds(const Param &curve, size_t index) {
     // never hand std::clamp an inverted range.
     if (bounds.lo > bounds.hi) std::swap(bounds.lo, bounds.hi);
     return bounds;
+}
+
+void normalizeCurve(Param *curve) {
+    if (!curve) return;
+    std::stable_sort(curve->keys.begin(), curve->keys.end(),
+                     [](const Keyframe &a, const Keyframe &b) { return a.time < b.time; });
+    for (Keyframe &key : curve->keys) {
+        if (!std::isfinite(key.time)) key.time = 0.0;
+        key.time = std::clamp(key.time, 0.0, 1.0);
+        if (!std::isfinite(key.value)) key.value = 0.0f;
+        key.value = std::clamp(key.value, 0.0f, 1.0f);
+        key.easing = normalizeCurveEasing(key.easing);
+    }
 }
 
 Color colorFromHsv(float h, float s, float v, float a) {

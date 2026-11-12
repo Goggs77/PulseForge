@@ -90,6 +90,10 @@ public:
     // callback share it, so the in-block previews (the Audio Source waveform)
     // read the same time as the frame being shown or rendered.
     double audioTimeAt(double playhead, double clipDuration) const;
+    // Converts the decoded audio clock back to the timeline playhead. Direct
+    // preview playback uses this instead of integrating wall time, so decoder
+    // hitches do not accumulate as A/V drift.
+    double playheadForClipPosition(double clipPosition) const;
 
     bool save(const std::string &path, std::string *error);
     // `shaders` is optional; it lets a retired "shader.pass" node be migrated to
@@ -169,5 +173,14 @@ int parseAudioBitrateKbps(const std::string &bitrate);
 // "<directory>/output.<container>" when the path is empty.
 std::string exportPathForContainer(const std::string &path, const std::string &container,
                                    const std::string &directory);
+
+// Refreshes values that belong to the current source file while preserving the
+// project's conversion intent and its currently resolved path.
+void applyMediaProbe(MediaRef &media, double duration, int sampleRate, int channels,
+                     const std::string &codec, long long bitRate, long long fileSize);
+// Installs a staged media reference only when decoding actually produced a
+// usable buffer. A failed replacement leaves the current project media intact.
+bool applyImportedMedia(Project &project, const MediaRef &candidate,
+                        const AudioBuffer &decoded);
 
 }  // namespace pf

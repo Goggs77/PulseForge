@@ -13,7 +13,7 @@ public:
     ~AudioClip();
 
     // Decodes anything ffmpeg can read into interleaved float samples.
-    bool load(const std::string &path, int sampleRate, std::string *error);
+    bool load(const std::string &path, int sampleRate, std::string *error, int channels = 2);
     // Adopts a clip that was decoded, analysed and measured on a worker thread
     // (the async audio loading path): the state load() leaves behind, without
     // the decode. The overview vectors are the buckets buildOverview would have

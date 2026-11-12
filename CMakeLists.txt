@@ -208,14 +208,27 @@ if (PF_BUILD_TOOLS)
     # The probe talks raw OpenGL, which needs raylib's bundled glad headers.
     target_include_directories(pf_probe PRIVATE "${CRYSTALGUI_DIR}/deps/raylib/src/external")
 
-    add_executable(pf_selftest tools/selftest.cpp)
+    add_executable(pf_selftest tools/selftest.cpp tools/regression_samples.cpp)
     target_link_libraries(pf_selftest PRIVATE pulseforge_core)
     target_include_directories(pf_selftest PRIVATE "${CRYSTALGUI_DIR}/deps/raylib/src/external")
+    target_compile_definitions(pf_selftest PRIVATE
+        PF_TEST_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders"
+        PF_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/regression_samples")
 
     add_executable(pf_stage tools/stage_dump.cpp)
     target_link_libraries(pf_stage PRIVATE pulseforge_core)
     target_include_directories(pf_stage PRIVATE "${CRYSTALGUI_DIR}/deps/raylib/src/external")
 
+    add_executable(pf_export_probe tools/export_probe.cpp)
+    target_link_libraries(pf_export_probe PRIVATE pulseforge_core)
+    target_include_directories(pf_export_probe PRIVATE
+        "${CRYSTALGUI_DIR}/deps/raylib/src/external")
+
     add_executable(pf_migrate tools/migrate.cpp)
     target_link_libraries(pf_migrate PRIVATE pulseforge_core)
+
+    add_executable(pf_fake_ffmpeg tools/fake_ffmpeg.cpp)
+    add_dependencies(pf_selftest pf_fake_ffmpeg)
+    target_compile_definitions(pf_selftest PRIVATE
+        PF_FAKE_FFMPEG_EXE="$<TARGET_FILE:pf_fake_ffmpeg>")
 endif ()

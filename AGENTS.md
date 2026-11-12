@@ -30,8 +30,9 @@ cmake --build I:\Goggs\Works\c++\PulseForge\build --parallel 8
 - ffmpeg/ffprobe are located on `PATH` (`PF_FFMPEG_EXE`/`PF_FFPROBE_EXE` cache
   entries) and baked into the binary as defaults.
 - Binaries land in `build/bin` (`PulseForge.exe`, `pf_selftest.exe`,
-  `pf_probe.exe`, `pf_stage.exe`, `pf_migrate.exe`). The app expects `resource/`
-  and `assets/` next to the executable, or beside the working directory.
+  `pf_probe.exe`, `pf_stage.exe`, `pf_export_probe.exe`, `pf_migrate.exe`). The
+  app expects `resource/` and `assets/` next to the executable, or beside the
+  working directory.
 - The startup banner prints the version and the build time. The `build_stamp`
   target runs `cmake/BuildStamp.cmake` on every build to rewrite
   `build/generated/build_stamp.h` (`PF_BUILD_STAMP`), which is why the app
@@ -159,7 +160,15 @@ monitor's source/silent/processed decisions). The Math checks include Lerp/Clamp
 (port values versus Inspector fallbacks) and the Transform block's
 pass-through/zoom/translation, and the Shader check compiles the three bundled
 templates. Automation's Slice mode is checked numerically (holds the first/last
-value outside the window and mirrors when reversed), and the Sorting check
+value outside the window and mirrors when reversed), the easing matrix checks
+all family/mode ids and project round trips, the Loop check asserts the
+published normalized phase, and malformed hand-edited keys are normalized on
+load. Trigger coverage checks Scalar mixing, rising-edge threshold semantics,
+Ringbuffer Clean/Reset Phase, Modulo Counter wrap/normalization, the Filter
+impulse, Guard and Beat Pulse outputs, and state reset. Amount / VCA checks the
+dB gain range, cube-root blend and dry/wet amount; project schema version 2
+migrates version 1 linear gain, Amount above 1 and the retired Curve exponent.
+The Sorting check
 covers the group's layered order (compacted depths, row rules), the member list
 parsing/formatting and a Sticky Note/Group project round trip. It also checks
 the Picture block (a BMP with a red top and blue bottom decodes the right way
@@ -199,6 +208,16 @@ It writes `selftest_output.mp4`, `selftest_project.pforge`,
 `selftest_media.mp4` and (when GPUs are available) `selftest_nvenc.mp4` into the
 current directory - delete them when you are done.
 
+The first part of `pf_selftest` is the isolated sample suite
+(`tools/regression_samples.cpp`). It generates one `.pforge` per defect in
+`build/regression_samples/projects/`, loads each sample back from disk, and runs
+the remaining samples after a failure. Every case writes its own detailed log in
+`build/regression_samples/logs/<case>.log`; the list of invariants is maintained
+in `tests/REGRESSION_SAMPLES.md`. The suite owns and clears only those two
+generated directories. Add a new case for each reproduced defect, keep one bug
+per case (parameter matrices are fine for one class of bug), and include concrete
+measurements plus graph/audio-region timing in the log.
+
 Other tools:
 
 - `pf_stage.exe <audio> <stage> <out.png> [time] [width] [height]` - renders one
@@ -208,6 +227,9 @@ Other tools:
   full-size frame of a real project (defaults to its video size) and dumps every
   intermediate Image as `node_<id>_<kind>.png`, which is the quickest way to
   compare a migrated project against an older export.
+- `pf_export_probe.exe <project.pforge> <out> [start] [end] [audio] [ui|nofaststart|noaudio]`
+  - runs the real export path headlessly and prints render, PBO readback, pipe
+  write, NVENC, and UI-callback timings.
 - `pf_probe.exe` - OpenGL/readback probe for render-target experiments.
 - `pf_migrate.exe <project.pforge> [...]` - loads projects through the current
   migrations and rewrites them in place, keeping `<name>.pforge.bak`.
@@ -247,7 +269,7 @@ src/render   OpenGL renderer, shader library, geometry, frame readback
 src/export   ffmpeg child process, exporter (frames in, video out)
 src/ui       App shell, GraphCanvas, Inspector, Timeline, Preview, dialogs,
              immediate-mode widgets and the theme
-tools        pf_selftest, pf_probe, pf_stage
+tools        pf_selftest, pf_probe, pf_stage, pf_export_probe, pf_migrate
 assets       bundled .glsl shaders reachable as "assets/shaders/x.glsl"
 docs         rendering notes and the README overlay image
 ```
@@ -266,17 +288,32 @@ docs         rendering notes and the README overlay image
   blocks whose ports follow their configuration store them in
   `Node::dynamicInputs` (the Shader block derives them from the uniforms its file
   uses). Never index `def->inputs` directly - use the accessors.
+- `PortType::Trigger` is a distinct graph intent but a Scalar alias at runtime:
+  `isScalarLikePort` must be used anywhere Scalar propagation, audio-rate region
+  construction or conversion is decided. Trigger values are not clamped; the
+  edge is exactly `previous < 1 && current >= 1`. Each Trigger input calls
+  `Node::triggerStruck(port, inputs)` beside exactly one state action, which keeps
+  previous-value history per input port. Trigger outputs publish 1 or 0 through
+  normal Scalar `Value` payloads.
 - Modulation inputs are **appended** to a block's input list: saved projects store
   links by port index, so inserting a port in the middle would re-target them.
   The convention for the value is: rates/frequencies multiply by `2^input`
   (octaves), levels multiply by `(1 + input)` and offsets add the input.
 - Ports that *are* the value rather than a modulation of it (Lerp's
   A/B/Factor, Clamp's In/Min/Max, Transform's Amount and pre-offset, Blend's
-  Opacity) follow the other convention: a connected Scalar port replaces the
+  Opacity, Amount / VCA's Amount) follow the other convention: a connected
+  Scalar port replaces the
   matching Inspector value and `publishEffective` makes the slider follow it,
   while an unconnected port falls back to the Inspector. `scalarOrParam` in
   `Registry.cpp` is the helper; keep both directions working so a block is
   usable with or without patch cables.
+- Amount / VCA is a dry/wet processor, not two gain stages. Amount is clamped
+  to 0..1 and mixes the untouched input with the wet chain. Wet processing is
+  dB gain (`-96 dB` = mute, maximum `+36 dB`; connected Gain adds 24 dB per
+  unit), a 0..1 blend towards signed `cbrt(x)`, offset, then optional
+  quantization clamped to -1..1. Quantize step 1 therefore emits only -1, 0 or
+  1. Project schema version 1 linear Gain is migrated to dB on load; the old
+  Curve exponent has no equivalent and migrates to an unshaped wet path.
 - Math blocks shape their output with `applyOutputShape` (gain and offset) and
   carry **no clamp of their own**: bounding a value is the Clamp block's job,
   whose Min/Max are ports. Do not re-add Clamp min/max parameters to `math.*`;
@@ -291,11 +328,13 @@ docs         rendering notes and the README overlay image
   `ctx.time` (the same base as the timeline ruler): `(time - start)/(finish -
   start)` clamped to 0..1, so outside the window the output holds the curve's
   first or last value and a Start past the Finish mirrors the curve (a negative
-  span). `evalAutomation` still publishes `runtimeState["pos"]` as the slice
-  position, which is what the in-block curve pivot and the inspector's curve
-  editor follow. The timeline draws one lane per slice automation
-  (`TimelineWidget.cpp`) with a Start->Finish direction arrow and two draggable
-  handles; dragging writes the `start`/`finish` params, snapped to video frames,
+  span). `evalAutomation` publishes `runtimeState["pos"]` after Slice or Loop
+  mapping; both the in-block pivot and Inspector playhead must use that
+  published phase. The timeline draws one lane for every Automation
+  (`TimelineWidget.cpp`), graphing the curve and its keys in every mode:
+  full-timeline spans the ruler, Loop draws repeated cycle domains, and Slice
+  adds a colour-coded region with two draggable handles. Dragging writes the
+  `start`/`finish` params, snapped to video frames,
   and `UiState::sliceDragNode`/`sliceDragEnd` carry the drag between frames. The
   `sliceColor` param colours the lane and its handles so several slices stay
   apart, and a slice is drawn from `min(start, finish)` so a reversed one still
@@ -307,20 +346,33 @@ docs         rendering notes and the README overlay image
   get the block id appended ("Automation #17"), because several automations
   usually share the default name. Slice and Loop are mutually exclusive in
   practice: the slice mapping wins when both are on.
-- The in-block **curve editor** (`ui::curveEditor`, Widgets.cpp) keeps a dragged
+- The Inspector **curve editor** (`ui::curveEditor`, Widgets.cpp) keeps a dragged
   key between its neighbours: the drag clamps the key's time to
   `curveKeyBounds(curve, index)` (Port.cpp), which is the previous and next key
   time, or 0/1 at the ends. Without it the release sort could reorder the keys
-  under the pointer and hand the drag to another key. Unsorted keys (a
-  hand-edited project) get the bounds swapped rather than an inverted
-  `std::clamp` range. The Slice handles on the timeline are *not* bounded like
-  this - a Start dragged past the Finish has to stay possible.
+  under the pointer and hand the drag to another key. Loaded curves pass through
+  `normalizeCurve`, which sorts keys, clamps finite time/value data into 0..1 and
+  maps unknown easing ids to Linear; `evalCurve` then uses a binary search,
+  including in the audio-rate loop. Right-clicking a key opens the deferred
+  foreground key editor for exact time/value, deletion and the incoming
+  segment's easing. `CurveEasingFamily` covers Linear, Quadratic, Cubic, Sine,
+  Exponential, Spring and Step; the first five directional families support IN,
+  OUT and INOUT. Legacy ids 0..4 retain their original meanings. The editor draws
+  an opaque waveform bed for the automation domain (Slice, one Loop cycle, or
+  the full timeline) and maps popup times back through the same signed domain.
+  Curve drawing and hit-testing must honor both `inputBlocked()` and the
+  enclosing Inspector scroll viewport. The Slice handles on the timeline are
+  *not* bounded like key drags - a Start dragged past the Finish has to stay
+  possible.
 - The **Preferences** dialog's rows scroll (`UiState::preferencesScroll`) the
   same way the Inspector's do: the view is scissored above the pinned Save and
   Close buttons, the wheel is read after the rows are laid out and the bar sits
   in the right margin. At the default GUI scaling the full section list is
   taller than the dialog, which is what used to push the output settings behind
-  the footer. Opening the dialog resets the offset.
+  the footer. Opening the dialog resets the offset. Its *Reset all state* button
+  calls `resetAllBlockState`: playback pauses, every `Node::resetSignalState`
+  runs, monitor/rendered buffers are discarded, and renderer-owned feedback is
+  cleared. Serialized parameters and the project dirty flag stay untouched.
 - Every dialog rectangle, inset and control height goes through `ui::s()`.
   This includes the export settings dialog and the frozen progress overlay;
   text helpers scale their font size themselves, so only layout geometry needs
@@ -419,6 +471,11 @@ docs         rendering notes and the README overlay image
   so they scale with the canvas zoom exactly like the block and never clip.
   `drawNodeVisual` scissorstamps its own body and therefore ends the caller's
   scissor: the canvas re-establishes its viewport clip right after the call.
+- Any block with retained memory must clear it in `Node::resetSignalState`; this
+  includes Trigger previous values, Beat Pulse cell history, Filter state,
+  Ringbuffer contents/phase, Meter history and Modulo Counter state. Exporter
+  audio/video passes call that reset, and the Preferences action uses the same
+  path so preview, export and manual reset cannot disagree.
 - UI text goes through the atlas helpers: `ui::drawText`, `drawTextClipped`,
   `drawTextWrapped`/`textWrappedHeight`. Do not use CrystalGUI's
   `CguiDrawTextPro`; it renders thin strokes and wraps with a guessed line count.
@@ -458,6 +515,14 @@ docs         rendering notes and the README overlay image
   `UpdateAudioStream` must write exactly one sub-buffer (2048 frames) per call,
   primed after `PlayAudioStream`; anything shorter is zero-filled and sounds like
   periodic silence.
+- Import decodes at the source sample rate and preserves 1..8 source channels.
+  `ffmpeg::decodeAudioFloat` takes the target channel count explicitly; do not
+  restore a hard-coded `-ac 2`. The 100 MB compressed-file guard is only the
+  first check: `MediaMetadata.h` also estimates decoded 32-bit PCM and the shared
+  decoder has a hard output-byte cap, because a small compressed file can expand
+  to gigabytes of samples. Project-open refreshes duration/rate/channel/codec/
+  bitrate/file-size with `applyMediaProbe` instead of trusting stale saved media
+  metadata, while preserving the AAC conversion intent.
 - Import decodes at the source sample rate. `chooseAudioEncoder`
   (`core/Project.cpp`) matches the export codec and bitrate to the source; PCM
   sources become FLAC inside Matroska (players otherwise output silence), and a
@@ -470,20 +535,39 @@ docs         rendering notes and the README overlay image
   `AudioClip::hasTranscodedAudio()` is the bytes, which may not exist yet, so
   checks that only need the plan (the export quality reminder) use the flag.
 - **Async audio loading** (Preferences, default on) moves decode + analysis +
-  peak + timeline overview onto a worker thread (`UiState::AudioLoadTask`,
-  `startAudioLoad`/`pollAudioLoad` in App.cpp). The worker touches only its task
-  and publishes with `finished.store(release)`; the main thread joins it in
-  `pollAudioLoad`, hands the buffer to `AudioClip::adopt` and then runs the
-  completion step (`onDone`) - project-open and import each pass their own. While
+  peak + timeline overview onto a worker (`UiState::AudioLoadTask`,
+  `startAudioLoad`/`pollAudioLoad` in App.cpp). `core/AsyncJob.h` owns the future
+  and keeps abandoned jobs alive until they finish; replacing a load must never
+  join the old decoder on the UI thread. The main thread polls, hands the buffer
+  to `AudioClip::adopt`, and then runs the completion step (`onDone`) -
+  project-open and import each pass their own. While
   a load is in flight `UiState::audioLoading` greys the timeline and the preview
   (`ui::blockRegion` makes their widgets ignore the mouse, and the panels draw a
   "Loading audio..." overlay); play and export refuse to start. The loader never
   runs during an export, and the project's own path (`.pforge`) still installs
   the graph immediately - only the clip waits.
+- Audio and Analysis are explicit data dependencies. Blocks must read
+  `in[port]`, not fall back to `ctx.audio`, `ctx.analysis`, global feature
+  uniforms, or a previously uploaded analysis texture. Shader source discovery
+  ignores comments and quoted literals, recognizes spaced `uUser [ n ]`, and
+  exposes `Analysis` whenever audio helper uniforms are executable and `Beat`
+  for `uBeat`; each Shader pass binds textures/scalars from its own Analysis and
+  Beat ports.
+- `AnalysisData::coversTime` is the single validity check for a connected
+  analysis. A window's valid span is `[originTime, originTime + duration)`;
+  comparing a playhead directly to `duration` breaks every live FFT window whose
+  origin is later in the clip and freezes processed Spectrum displays.
+- The Audio-rate planner builds independent components from Scalar-connected
+  ADC/DAC nodes. Components can run at different rates, while one component that
+  actually merges different sample-rate sources is an error.
+  `Graph::lastAudioRateRegions*` and `Graph::lastAudioRateMs` are runtime
+  diagnostics for logs. Scheduling condenses each component to one DAG node, so
+  frame-rate processors between two ADC domains run in topological order rather
+  than after both regions.
 - Export always goes through `Exporter::buildCommand`. Quality options are
   per-family (`-crf` for x264/x265/SVT-AV1, `-cq` for NVENC, `-global_quality`
-  for Quick Sync, `-qp_i/-qp_p` for AMF). `-af apad` plus `-shortest` keeps a
-  short audio track from cutting the video. GPU encoders are probed with
+  for Quick Sync, `-qp_i/-qp_p` for AMF). Audio is padded to the explicit output
+  duration and bounded with `-t`. GPU encoders are probed with
   `ffmpeg::canRunVideoEncoder` before a run, and
   `exportPathForContainer` keeps the file extension in step with the container.
 - The export's soundtrack is **exclusively** the signal wired into `out.audio`.
@@ -496,8 +580,24 @@ docs         rendering notes and the README overlay image
   unconnected Audio Output exports no audio track. Keep the per-frame window
   logic contiguous so this path stays sample-exact, and keep `buildCommand`'s
   `audioSeek` at 0 for the rendered WAV (it already starts at the export offset).
+  The per-frame collector owns its assembled samples and zero-fills any source
+  gap after EOF, so fixed-duration videos keep a full-length soundtrack. Do not
+  clamp `ctx.audioTime` in offline rendering. The video pass sets
+  `EvalContext::audioOutputAlreadyRendered`; ADC/DAC components that cannot reach
+  Video Output are then skipped instead of being rendered a second time.
   `buildCommand`'s `muteAudio` flag is what turns an empty override into `-an`;
   without it the empty path would fall back to the media file.
+- Export progress carries separate `renderMs`, `readbackMs`, `pipeWriteMs` and
+  `callbackMs` measurements. Use `pf_export_probe` to distinguish graph rendering,
+  PBO completion, ffmpeg pipe backpressure and editor redraw cost; do not infer
+  the bottleneck from overall GPU utilization alone.
+- `Exporter::progressText` is the single label formatter for export progress.
+  The processed-audio pre-pass reports sample throughput (`sps`, two decimals)
+  and its ETA in seconds; video encoding continues to use frame FPS.
+- Muxed exports use `apad=whole_dur=<video duration>` plus a matching output
+  `-t`; do not restore bare `-af apad` with `-shortest`. That open-ended pair
+  lets ffmpeg retain gigabytes of raw frames while NVENC falls behind and
+  starves the render/readback chain.
 - `Exporter::audioRoute` also reports `Source` for a **passthrough bridge**: a
   Unity ADC whose channels reach a DAC that feeds the Audio Output untouched.
   `passthroughSourcePort` walks each DAC input back and accepts only transparent
@@ -637,7 +737,10 @@ docs         rendering notes and the README overlay image
   therefore trails the graph by one frame - that lag is what prevents the mirror
   from feeding back into itself, so do not "fix" it by capturing before the
   graph runs. During an export the preview pane is fed the frame the exporter
-  just rendered, so the editor (and its mirror) shows the pipeline live.
+  just rendered, so the editor (and its mirror) shows the pipeline live. Export
+  UI redraws are throttled to 30 Hz when a mirror exists and 10 Hz otherwise;
+  swapping the full editor every exported frame serialized GPU readback and
+  starved NVENC.
 - **Hyper resolution** (`render.selfref`'s `hyper` parameter, 1..4) is what keeps
   a mirror sharp when a Transform zooms into it: `Graph::renderCaptureScale()`
   resolves the largest enabled Self Reference's factor and
@@ -702,7 +805,10 @@ docs         rendering notes and the README overlay image
   region (a frame-rate Scalar applied to a waveform).
 - The Spectrum Analyzer is input-driven: it emits no Analysis when its Audio
   port is unconnected, uses `ctx.analysis` only when that port is exactly the
-  decoded clip, and otherwise measures a live window with `analyzeWindow`.
+  decoded clip and the playhead is inside its duration, and otherwise measures
+  a live window with `analyzeWindow`. Past the source EOF it publishes silence;
+  clamping to the last analysis frame made fixed-length videos keep reacting to
+  stale audio.
   `analyzeWindow` ends at the current video frame's end, so the analysis matches
   the samples the region produced in the same evaluation. A processed input
   reaches this block one video frame at a time, which is shorter than the FFT

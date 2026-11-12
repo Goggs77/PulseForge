@@ -230,6 +230,26 @@ void Renderer::resetPersistent() {
     persistent_.clear();
 }
 
+void Renderer::resetAnalysisState() {
+    static const AnalysisData empty;
+    uploadAnalysisTextures(empty, 0.0);
+    lastOnsetTime_ = -1.0;
+    beatInterval_ = 0.5;
+    lastOnsetLevel_ = 0.0;
+}
+
+void Renderer::resetScreenCapture() {
+    if (screenCapture_ && screenCapture_->valid()) UnloadRenderTexture(screenCapture_->texture);
+    screenCapture_.reset();
+}
+
+void Renderer::resetProjectState() {
+    resetPersistent();
+    resetAnalysisState();
+    resetScreenCapture();
+    releasePictures();
+}
+
 // ---------------------------------------------------------------------------
 // Pictures and fonts (Picture / Textbox blocks)
 // ---------------------------------------------------------------------------
@@ -482,9 +502,39 @@ const Renderer::UniformLocs &Renderer::locations(Shader *shader) {
 
 void Renderer::drawShaderPass(Shader *shader, const EvalContext &ctx, Texture2D prev,
                               Texture2D input2, Texture2D feedback, const float *user, int userCount,
-                              Color colorA, Color colorB, const ShaderVectorUniforms &vectors) {
+                              Color colorA, Color colorB, const ShaderVectorUniforms &vectors,
+                              const AnalysisData *analysis, float beat) {
     if (!shader || !current_) return;
     const UniformLocs &loc = locations(shader);
+
+    float bass = 0.0f;
+    float mid = 0.0f;
+    float treble = 0.0f;
+    float level = 0.0f;
+    float onset = 0.0f;
+    const bool analysisInside = analysis && analysis->coversTime(ctx.audioTime);
+    if (analysisInside) {
+        uploadAnalysisTextures(*analysis, ctx.audioTime);
+        const float *row = analysis->spectrumRow(ctx.audioTime);
+        if (row && analysis->spectrumBins > 0) {
+            const int bins = analysis->spectrumBins;
+            const int bassEnd = std::max(1, bins / 8);
+            const int midEnd = std::max(bassEnd + 1, bins / 2);
+            const auto average = [&](int from, int to) {
+                float sum = 0.0f;
+                for (int i = from; i < to; ++i) sum += row[i];
+                return to > from ? sum / static_cast<float>(to - from) : 0.0f;
+            };
+            bass = average(0, bassEnd);
+            mid = average(bassEnd, midEnd);
+            treble = average(midEnd, bins);
+        }
+        level = analysis->valueAt(ctx.audioTime, 1);
+        onset = analysis->valueAt(ctx.audioTime, 3);
+    } else {
+        static const AnalysisData empty;
+        uploadAnalysisTextures(empty, ctx.audioTime);
+    }
 
     rlDrawRenderBatchActive();
     BeginShaderMode(*shader);
@@ -499,12 +549,12 @@ void Renderer::drawShaderPass(Shader *shader, const EvalContext &ctx, Texture2D 
     setVec2(loc.resolution, static_cast<float>(currentWidth_), static_cast<float>(currentHeight_));
     setVec2(loc.texel, 1.0f / static_cast<float>(std::max(1, currentWidth_)),
             1.0f / static_cast<float>(std::max(1, currentHeight_)));
-    setFloat(loc.bass, ctx.bass);
-    setFloat(loc.mid, ctx.mid);
-    setFloat(loc.treble, ctx.treble);
-    setFloat(loc.level, ctx.level);
-    setFloat(loc.onset, ctx.onset);
-    setFloat(loc.beat, ctx.beat);
+    setFloat(loc.bass, bass);
+    setFloat(loc.mid, mid);
+    setFloat(loc.treble, treble);
+    setFloat(loc.level, level);
+    setFloat(loc.onset, onset);
+    setFloat(loc.beat, beat);
     setVec4(loc.colorA, colorA);
     setVec4(loc.colorB, colorB);
     if (vectors.useVec2) setVec2(loc.vec2, vectors.vec2.x, vectors.vec2.y);
@@ -576,16 +626,6 @@ void Renderer::uploadAnalysisTextures(const AnalysisData &analysis, double time)
     UpdateTexture(waveform_, waveformPixels_.data());
 }
 
-void Renderer::updateAnalysisTextures(const EvalContext &ctx) {
-    if (ctx.analysis) {
-        uploadAnalysisTextures(*ctx.analysis, ctx.audioTime);
-        return;
-    }
-    // No global analysis: clear both textures so shaders read silence.
-    static const AnalysisData empty;
-    uploadAnalysisTextures(empty, ctx.audioTime);
-}
-
 // ---------------------------------------------------------------------------
 // Beat tracking
 // ---------------------------------------------------------------------------
@@ -614,7 +654,8 @@ ImageBufferPtr Renderer::renderFrame(Graph &graph, EvalContext &ctx, std::string
     ctx.renderer = this;
     ctx.shaders = &shaders_;
 
-    if (ctx.analysis) {
+    const bool analysisInside = ctx.analysis && ctx.analysis->coversTime(ctx.audioTime);
+    if (analysisInside) {
         const float *row = ctx.analysis->spectrumRow(ctx.audioTime);
         if (row) {
             const int bins = ctx.analysis->spectrumBins;
@@ -632,6 +673,13 @@ ImageBufferPtr Renderer::renderFrame(Graph &graph, EvalContext &ctx, std::string
         ctx.level = ctx.analysis->valueAt(ctx.audioTime, 1);
         ctx.onset = ctx.analysis->valueAt(ctx.audioTime, 3);
         ctx.rms = ctx.analysis->valueAt(ctx.audioTime, 0);
+    } else {
+        ctx.bass = 0.0f;
+        ctx.mid = 0.0f;
+        ctx.treble = 0.0f;
+        ctx.level = 0.0f;
+        ctx.onset = 0.0f;
+        ctx.rms = 0.0f;
     }
 
     updateBeatPhase(ctx);
@@ -642,7 +690,9 @@ ImageBufferPtr Renderer::renderFrame(Graph &graph, EvalContext &ctx, std::string
         ctx.beat = static_cast<float>(phase - std::floor(phase));
     }
 
-    updateAnalysisTextures(ctx);
+    // Analysis textures/features are bound by each shader pass from its own
+    // explicit Analysis input. Uploading project-global data here made custom
+    // Shaders leak audio data and made pass results depend on unrelated blocks.
 
     if (!graph.evaluate(ctx)) {
         if (error) *error = graph.lastError;

@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <queue>
+#include <set>
 #include <unordered_map>
 
 #include "core/Profile.h"
@@ -16,6 +19,10 @@ void Graph::clear() {
     links.clear();
     nextId = 1;
     lastError.clear();
+    lastAudioRateRegions = 0;
+    lastAudioRateRegionsEvaluated = 0;
+    lastAudioRateSamples = 0;
+    lastAudioRateMs = 0.0;
 }
 
 Node *Graph::addNode(const std::string &kind, float x, float y) {
@@ -161,6 +168,29 @@ const Link *Graph::findInputLink(int toNode, int toPort) const {
     return nullptr;
 }
 
+void Graph::remapInputLinks(int toNode, const std::vector<std::string> &previousPortNames) {
+    Node *node = find(toNode);
+    if (!node) return;
+    const std::vector<PortDesc> &currentPorts = node->inputPorts();
+    links.erase(std::remove_if(links.begin(), links.end(),
+                               [&](Link &link) {
+                                   if (link.toNode != toNode) return false;
+                                   if (link.toPort < 0 ||
+                                       link.toPort >= static_cast<int>(previousPortNames.size())) {
+                                       return true;
+                                   }
+                                   const std::string &name =
+                                       previousPortNames[static_cast<size_t>(link.toPort)];
+                                   for (size_t port = 0; port < currentPorts.size(); ++port) {
+                                       if (currentPorts[port].name != name) continue;
+                                       link.toPort = static_cast<int>(port);
+                                       return false;
+                                   }
+                                   return true;
+                               }),
+                links.end());
+}
+
 bool Graph::topologicalOrder(std::vector<int> &order, std::string *error) const {
     order.clear();
     std::unordered_map<int, int> indegree;
@@ -197,10 +227,10 @@ namespace {
 // producers; their value is held while the region runs.
 bool isPureScalarBlock(const Node &node) {
     for (const PortDesc &input : node.inputPorts()) {
-        if (input.type != PortType::Scalar && input.type != PortType::None) return false;
+        if (!isScalarLikePort(input.type) && input.type != PortType::None) return false;
     }
     for (const PortDesc &output : node.outputPorts()) {
-        if (output.type == PortType::Scalar) return true;
+        if (isScalarLikePort(output.type)) return true;
     }
     return false;
 }
@@ -236,11 +266,24 @@ void syncDynamicChannelPorts(Graph &graph) {
     }
 }
 
+struct AudioRateRegionPlan {
+    std::vector<int> region;  // topological order within the component
+    bool drivesVisual = false;
+};
+
+struct AudioRateStep {
+    int nodeId = 0;
+    int region = -1;
+};
+
 struct AudioRatePlan {
     bool active = false;
-    std::vector<int> region;  // topological order
-    std::vector<int> before;  // frame-rate nodes evaluated first
-    std::vector<int> after;   // frame-rate nodes evaluated last
+    // Scalar-connected ADC/DAC components are independent until they merge at
+    // an actual Scalar block. Separate components can have different rates.
+    std::vector<AudioRateRegionPlan> regions;
+    // Treat each region as one node in a condensed topological schedule. This
+    // preserves frame-rate processors that sit between two audio-rate domains.
+    std::vector<AudioRateStep> schedule;
 };
 
 // Spectrum exposes different ports and parameters per preset. When the preset
@@ -312,8 +355,8 @@ AudioRatePlan buildAudioRatePlan(const Graph &graph, const std::vector<int> &ord
         const std::vector<PortDesc> &inputs = target.inputPorts();
         if (link.fromPort < 0 || link.fromPort >= static_cast<int>(outputs.size()) ||
             link.toPort < 0 || link.toPort >= static_cast<int>(inputs.size()) ||
-            outputs[static_cast<size_t>(link.fromPort)].type != PortType::Scalar ||
-            inputs[static_cast<size_t>(link.toPort)].type != PortType::Scalar) {
+            !isScalarLikePort(outputs[static_cast<size_t>(link.fromPort)].type) ||
+            !isScalarLikePort(inputs[static_cast<size_t>(link.toPort)].type)) {
             continue;
         }
         scalarOut[static_cast<size_t>(from->second)].push_back(to->second);
@@ -362,33 +405,153 @@ AudioRatePlan buildAudioRatePlan(const Graph &graph, const std::vector<int> &ord
         }
     }
 
-    std::vector<unsigned char> downstream(static_cast<size_t>(count), 0);
-    pending.clear();
-    for (int i = 0; i < count; ++i) {
-        if (inRegion[static_cast<size_t>(i)]) pending.push_back(i);
+    std::vector<int> orderIndex(static_cast<size_t>(count), -1);
+    for (size_t i = 0; i < order.size(); ++i) {
+        const auto index = indexOf.find(order[i]);
+        if (index != indexOf.end()) orderIndex[static_cast<size_t>(index->second)] =
+            static_cast<int>(i);
     }
-    for (size_t next = 0; next < pending.size(); ++next) {
-        const int current = pending[next];
-        for (const int targetIndex : allOut[static_cast<size_t>(current)]) {
-            if (inRegion[static_cast<size_t>(targetIndex)] ||
-                downstream[static_cast<size_t>(targetIndex)]) {
-                continue;
-            }
-            downstream[static_cast<size_t>(targetIndex)] = 1;
-            pending.push_back(targetIndex);
+
+    std::vector<int> component(static_cast<size_t>(count), -1);
+    std::vector<std::vector<int>> components;
+    for (int start = 0; start < count; ++start) {
+        if (!inRegion[static_cast<size_t>(start)] ||
+            component[static_cast<size_t>(start)] >= 0) {
+            continue;
+        }
+        const int componentIndex = static_cast<int>(components.size());
+        components.emplace_back();
+        std::vector<int> queue{start};
+        component[static_cast<size_t>(start)] = componentIndex;
+        for (size_t next = 0; next < queue.size(); ++next) {
+            const int current = queue[next];
+            components.back().push_back(current);
+            const auto visit = [&](const std::vector<int> &adjacent) {
+                for (const int target : adjacent) {
+                    if (!inRegion[static_cast<size_t>(target)] ||
+                        component[static_cast<size_t>(target)] >= 0) {
+                        continue;
+                    }
+                    component[static_cast<size_t>(target)] = componentIndex;
+                    queue.push_back(target);
+                }
+            };
+            visit(scalarOut[static_cast<size_t>(current)]);
+            visit(scalarIn[static_cast<size_t>(current)]);
         }
     }
 
-    for (const int id : order) {
-        const auto index = indexOf.find(id);
-        if (index == indexOf.end()) continue;
-        const Node &node = graph.nodes[static_cast<size_t>(index->second)];
-        if (!node.enabled) continue;
-        if (inRegion[static_cast<size_t>(index->second)]) plan.region.push_back(id);
-        else if (downstream[static_cast<size_t>(index->second)]) plan.after.push_back(id);
-        else plan.before.push_back(id);
+    for (std::vector<int> &members : components) {
+        std::sort(members.begin(), members.end(), [&](int a, int b) {
+            return orderIndex[static_cast<size_t>(a)] < orderIndex[static_cast<size_t>(b)];
+        });
+        AudioRateRegionPlan regionPlan;
+        std::vector<unsigned char> reached(static_cast<size_t>(count), 0);
+        std::vector<int> queue;
+        for (const int member : members) {
+            regionPlan.region.push_back(graph.nodes[static_cast<size_t>(member)].id);
+            reached[static_cast<size_t>(member)] = 1;
+            queue.push_back(member);
+        }
+        for (size_t next = 0; next < queue.size(); ++next) {
+            for (const int target : allOut[static_cast<size_t>(queue[next])]) {
+                if (reached[static_cast<size_t>(target)]) continue;
+                reached[static_cast<size_t>(target)] = 1;
+                queue.push_back(target);
+                if (graph.nodes[static_cast<size_t>(target)].kind == "out.video") {
+                    regionPlan.drivesVisual = true;
+                }
+            }
+        }
+        plan.regions.push_back(std::move(regionPlan));
     }
-    plan.active = !plan.region.empty();
+    std::sort(plan.regions.begin(), plan.regions.end(), [&](const auto &a, const auto &b) {
+        const auto indexA = indexOf.find(a.region.front());
+        const auto indexB = indexOf.find(b.region.front());
+        if (indexA == indexOf.end() || indexB == indexOf.end()) return false;
+        return orderIndex[static_cast<size_t>(indexA->second)] <
+               orderIndex[static_cast<size_t>(indexB->second)];
+    });
+
+    const int regionCount = static_cast<int>(plan.regions.size());
+    const int groupCount = regionCount + count;
+    std::vector<int> groupOfNode(static_cast<size_t>(count), -1);
+    std::vector<int> groupOrder(static_cast<size_t>(groupCount), count + 1);
+    std::vector<unsigned char> groupActive(static_cast<size_t>(groupCount), 1);
+    for (int region = 0; region < regionCount; ++region) {
+        for (const int id : plan.regions[static_cast<size_t>(region)].region) {
+            const auto index = indexOf.find(id);
+            if (index == indexOf.end()) continue;
+            groupOfNode[static_cast<size_t>(index->second)] = region;
+            groupOrder[static_cast<size_t>(region)] =
+                std::min(groupOrder[static_cast<size_t>(region)],
+                         orderIndex[static_cast<size_t>(index->second)]);
+        }
+    }
+    for (int index = 0; index < count; ++index) {
+        if (groupOfNode[static_cast<size_t>(index)] >= 0) continue;
+        const int group = regionCount + index;
+        groupOfNode[static_cast<size_t>(index)] = group;
+        groupOrder[static_cast<size_t>(group)] =
+            orderIndex[static_cast<size_t>(index)];
+        groupActive[static_cast<size_t>(group)] = 1;
+    }
+    for (int index = 0; index < count; ++index) {
+        if (groupOfNode[static_cast<size_t>(index)] < regionCount) {
+            groupActive[static_cast<size_t>(regionCount + index)] = 0;
+        }
+    }
+
+    std::vector<std::vector<int>> groupOut(static_cast<size_t>(groupCount));
+    std::vector<int> indegree(static_cast<size_t>(groupCount), 0);
+    std::set<std::pair<int, int>> edges;
+    for (const Link &link : graph.links) {
+        const auto from = indexOf.find(link.fromNode);
+        const auto to = indexOf.find(link.toNode);
+        if (from == indexOf.end() || to == indexOf.end()) continue;
+        const int fromGroup = groupOfNode[static_cast<size_t>(from->second)];
+        const int toGroup = groupOfNode[static_cast<size_t>(to->second)];
+        if (fromGroup < 0 || toGroup < 0 || fromGroup == toGroup ||
+            !edges.emplace(fromGroup, toGroup).second) {
+            continue;
+        }
+        groupOut[static_cast<size_t>(fromGroup)].push_back(toGroup);
+        ++indegree[static_cast<size_t>(toGroup)];
+    }
+    using PendingGroup = std::pair<int, int>;  // (original topological index, group)
+    std::priority_queue<PendingGroup, std::vector<PendingGroup>, std::greater<>> ready;
+    for (int group = 0; group < groupCount; ++group) {
+        if (groupActive[static_cast<size_t>(group)] &&
+            indegree[static_cast<size_t>(group)] == 0) {
+            ready.emplace(groupOrder[static_cast<size_t>(group)], group);
+        }
+    }
+    int scheduledGroups = 0;
+    int activeGroups = static_cast<int>(
+        std::count(groupActive.begin(), groupActive.end(), static_cast<unsigned char>(1)));
+    while (!ready.empty()) {
+        const int group = ready.top().second;
+        ready.pop();
+        ++scheduledGroups;
+        if (group < regionCount) {
+            plan.schedule.push_back(AudioRateStep{0, group});
+        } else {
+            const int index = group - regionCount;
+            plan.schedule.push_back(
+                AudioRateStep{graph.nodes[static_cast<size_t>(index)].id, -1});
+        }
+        for (const int target : groupOut[static_cast<size_t>(group)]) {
+            if (--indegree[static_cast<size_t>(target)] != 0) continue;
+            ready.emplace(groupOrder[static_cast<size_t>(target)], target);
+        }
+    }
+    if (scheduledGroups != activeGroups) {
+        plan.regions.clear();
+        plan.schedule.clear();
+        plan.active = false;
+        return plan;
+    }
+    plan.active = !plan.regions.empty();
     return plan;
 }
 
@@ -527,15 +690,16 @@ void sampleDacNode(Node &node, const EvalContext &ctx,
     (void)ctx;
 }
 
-void prepareDacBuffer(Node &node, const EvalContext &ctx, int rate, const void *source,
-                      long long sourceEnd, long long startFrame, long long endFrame) {
+void prepareDacBuffer(Node &node, const EvalContext &ctx, int rate, std::uint64_t sourceKey,
+                      long long startFrame, long long endFrame) {
     const long long frames = std::max<long long>(0, endFrame - startFrame);
     const int channels = std::max(1, static_cast<int>(node.inputPorts().size()));
-    char key[224];
+    char key[96];
     // The source buffer may grow while a Dynamics chain feeds it, so only its
     // identity (not its current length) belongs in the key; otherwise every
     // frame would look like a different render and restart the output buffer.
-    std::snprintf(key, sizeof(key), "%p|%d|%d|%d", source, rate, channels,
+    std::snprintf(key, sizeof(key), "%016llx|%d|%d|%d",
+                  static_cast<unsigned long long>(sourceKey), rate, channels,
                   node.pbool("clamp", true) ? 1 : 0);
     const bool reusable = node.audioRenderOutput && node.audioRenderKey == key &&
                           startFrame >= node.audioRenderStart &&
@@ -605,7 +769,8 @@ struct RegionStep {
 #endif
 };
 
-void compileRegion(Graph &graph, const AudioRatePlan &plan, std::vector<RegionStep> *steps) {
+void compileRegion(Graph &graph, const AudioRateRegionPlan &plan,
+                   std::vector<RegionStep> *steps) {
     steps->clear();
     steps->reserve(plan.region.size());
     std::unordered_map<int, Node *> nodesById;
@@ -672,7 +837,7 @@ void sampleRegionBlock(Node &node, EvalContext &ctx, const std::vector<RegionSou
             continue;
         }
         const Value &input = source.node->outputs[static_cast<size_t>(source.port)];
-        if (input.type == PortType::Scalar && ports[port].type == PortType::Scalar) {
+        if (isScalarLikePort(input.type) && isScalarLikePort(ports[port].type)) {
             // Prefer the reusable Scalar payload over copying a full Value with
             // its string and shared-pointer members.
             node.inputScratch[port].setScalar(input.scalar);
@@ -683,27 +848,60 @@ void sampleRegionBlock(Node &node, EvalContext &ctx, const std::vector<RegionSou
     if (node.def && node.def->evaluate) node.def->evaluate(node, ctx, node.inputScratch, node.outputs);
 }
 
-void evaluateAudioRegion(Graph &graph, const AudioRatePlan &plan, EvalContext &ctx) {
+bool evaluateAudioRegion(Graph &graph, const AudioRateRegionPlan &plan, EvalContext &ctx) {
     int rate = ctx.audio ? std::max(1, ctx.audio->sampleRate) : 48000;
-    const void *source = ctx.audio.get();
-    long long sourceEnd = -1;
+    std::vector<const AudioBuffer *> sources;
+    std::vector<std::string> sourceIdentities;
     for (const int id : plan.region) {
         Node *node = graph.find(id);
         if (!node || node->kind != "dsp.adc") continue;
         const Link *link = graph.findInputLink(id, 0);
         const Node *input = link ? graph.find(link->fromNode) : nullptr;
+        if (input && link) {
+            sourceIdentities.push_back(std::to_string(input->id) + ":" +
+                                       std::to_string(link->fromPort));
+        } else {
+            sourceIdentities.push_back("adc:" + std::to_string(id) + ":open");
+        }
         if (input && link->fromPort >= 0 &&
             link->fromPort < static_cast<int>(input->outputs.size())) {
             const AudioPtr buffer = input->outputs[static_cast<size_t>(link->fromPort)].audio;
             if (buffer) {
-                rate = std::max(1, buffer->sampleRate);
-                source = buffer.get();
-                sourceEnd = buffer->startFrame + buffer->frameCount;
+                const int bufferRate = std::max(1, buffer->sampleRate);
+                if (sources.empty()) {
+                    rate = bufferRate;
+                } else if (bufferRate != rate) {
+                    graph.lastError =
+                        "one audio-rate component mixes ADC sources with different sample rates";
+                    return false;
+                }
+                if (std::find(sources.begin(), sources.end(), buffer.get()) == sources.end()) {
+                    sources.push_back(buffer.get());
+                }
             }
-        } else if (ctx.audio) {
-            sourceEnd = ctx.audio->startFrame + ctx.audio->frameCount;
         }
-        break;
+    }
+    std::sort(sources.begin(), sources.end());
+    std::sort(sourceIdentities.begin(), sourceIdentities.end());
+    sourceIdentities.erase(
+        std::unique(sourceIdentities.begin(), sourceIdentities.end()),
+        sourceIdentities.end());
+    std::uint64_t sourceKey = 1469598103934665603ull;
+    const auto mix = [&](const std::string &text) {
+        for (const unsigned char byte : text) {
+            sourceKey ^= byte;
+            sourceKey *= 1099511628211ull;
+        }
+    };
+    if (sourceIdentities.empty()) {
+        char pointer[32];
+        std::snprintf(pointer, sizeof(pointer), "%p", static_cast<const void *>(ctx.audio.get()));
+        mix(pointer);
+    } else {
+        for (const std::string &identity : sourceIdentities) {
+            mix(identity);
+            mix("|");
+        }
     }
 
     const double fps = ctx.fps > 1.0f ? ctx.fps : 60.0f;
@@ -717,7 +915,6 @@ void evaluateAudioRegion(Graph &graph, const AudioRatePlan &plan, EvalContext &c
     }
     long long startFrame = std::max<long long>(0, std::llround(clipFrameStart * rate));
     long long endFrame = std::llround((clipFrameStart + 1.0 / fps) * rate);
-    if (sourceEnd >= 0) endFrame = std::min(endFrame, sourceEnd);
     if (endFrame < startFrame) endFrame = startFrame;
 
     // Compile the region once: nodes, their input sources and the ADC/DAC
@@ -731,10 +928,11 @@ void evaluateAudioRegion(Graph &graph, const AudioRatePlan &plan, EvalContext &c
     bool needsRender = !steps.empty();
     for (const RegionStep &step : steps) {
         if (step.kind != RegionStep::Kind::Dac) continue;
-        prepareDacBuffer(*step.node, ctx, rate, source, sourceEnd, startFrame, endFrame);
+        prepareDacBuffer(*step.node, ctx, rate, sourceKey, startFrame, endFrame);
         if (step.node->audioRenderWrite >= 0) needsRender = true;
         dacs.push_back(step.node->id);
     }
+    graph.lastAudioRateSamples += std::max<long long>(0, endFrame - startFrame);
 
     // One context for the whole loop: the evaluators only read it, and copying
     // it per sample was shared_ptr traffic for nothing.
@@ -793,12 +991,17 @@ void evaluateAudioRegion(Graph &graph, const AudioRatePlan &plan, EvalContext &c
         node->outputs[0].type = PortType::Audio;
         node->outputs[0].audio = node->audioRenderOutput;
     }
+    return true;
 }
 
 }  // namespace
 
 bool Graph::evaluate(EvalContext &ctx) {
     ctx.evaluation = ++evaluationSerial;
+    lastAudioRateRegions = 0;
+    lastAudioRateRegionsEvaluated = 0;
+    lastAudioRateSamples = 0;
+    lastAudioRateMs = 0.0;
     syncDynamicChannelPorts(*this);
     syncSpectrumPresets(*this);
     for (Node &node : nodes) node.runsAudioRate = false;
@@ -815,6 +1018,7 @@ bool Graph::evaluate(EvalContext &ctx) {
     }
 
     const AudioRatePlan plan = buildAudioRatePlan(*this, order);
+    lastAudioRateRegions = static_cast<int>(plan.regions.size());
     if (!plan.active) {
         for (const int id : order) {
             Node *node = find(id);
@@ -824,13 +1028,18 @@ bool Graph::evaluate(EvalContext &ctx) {
         return true;
     }
 
-    for (const int id : plan.before) {
-        Node *node = find(id);
-        if (node && node->enabled) evaluateFrameNode(*this, *node, ctx, true);
-    }
-    evaluateAudioRegion(*this, plan, ctx);
-    for (const int id : plan.after) {
-        Node *node = find(id);
+    for (const AudioRateStep &step : plan.schedule) {
+        if (step.region >= 0) {
+            const AudioRateRegionPlan &region =
+                plan.regions[static_cast<size_t>(step.region)];
+            if (ctx.audioOutputAlreadyRendered && !region.drivesVisual) continue;
+            ++lastAudioRateRegionsEvaluated;
+            const double regionStart = GetTime();
+            if (!evaluateAudioRegion(*this, region, ctx)) return false;
+            lastAudioRateMs += (GetTime() - regionStart) * 1000.0;
+            continue;
+        }
+        Node *node = find(step.nodeId);
         if (node && node->enabled) evaluateFrameNode(*this, *node, ctx, true);
     }
     return true;

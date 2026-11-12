@@ -4,12 +4,14 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <unordered_map>
 #include <string>
 
-#include "core/Registry.h"
+#include "core/MediaMetadata.h"
 #include "core/Profile.h"
+#include "core/Registry.h"
 #include "dsp/Analysis.h"
 #include "export/Exporter.h"
 #include "export/FFmpeg.h"
@@ -469,7 +471,7 @@ std::string monitorRouteIdentity(const UiState &state) {
     if (!source || !source->enabled) return "open";
     char text[320];
     const size_t channels =
-        source->kind == "dsp.dac" ? source->inputPorts().size() : 0;
+        static_cast<size_t>(Exporter::audioOutputChannels(project));
     std::snprintf(text, sizeof(text), "%d:%s|%zu|%s|%.4f|%.4f", source->id,
                   source->kind.c_str(), channels, project.audio.path.c_str(),
                   project.video.trimStart, project.effectiveDuration(project.audio.duration));
@@ -520,13 +522,7 @@ bool prepareMonitorAudio(UiState &state, std::string *error) {
             // before the stream starts.
             Exporter::resetRenderedAudio(state.project.graph);
             const int rate = state.clip.sampleRate() > 0 ? state.clip.sampleRate() : 48000;
-            int channels = 2;
-            const int sink = state.project.graph.audioSinkNodeId();
-            const Link *link = sink ? state.project.graph.findInputLink(sink, 0) : nullptr;
-            const Node *source = link ? state.project.graph.find(link->fromNode) : nullptr;
-            if (source && source->kind == "dsp.dac") {
-                channels = std::clamp(static_cast<int>(source->inputPorts().size()), 1, 8);
-            }
+            const int channels = Exporter::audioOutputChannels(state.project);
             const double fps = std::max(1.0, state.project.video.fps);
             const int frameSamples =
                 std::max(1, static_cast<int>(std::lround(rate / fps)));
@@ -566,6 +562,16 @@ void resetMonitor(UiState &state) {
     state.monitorRenderKey.clear();
     state.monitorRoute.clear();
     state.liveAudioFrame = -1;
+}
+
+// Clears GPU/render state whose lifetime is one project or one media source.
+// Node ids are only unique inside a project, so persistent feedback keyed by id
+// must never survive project switches.
+void resetProjectRenderState(UiState &state) {
+    state.renderer.resetProjectState();
+    state.lastCaptureFrame = -1;
+    state.previewEvaluation.reset();
+    state.canvasCacheKey = 0;
 }
 
 // Pushes the audio window produced by the most recent graph evaluation into
@@ -609,6 +615,15 @@ void catchUpLiveAudio(UiState &state, int targetFrame) {
 
 }  // namespace
 
+void resetAllBlockState(UiState &state) {
+    if (state.playing) pausePlayback(state);
+    for (Node &node : state.project.graph.nodes) node.resetSignalState();
+    resetMonitor(state);
+    resetProjectRenderState(state);
+    state.liveAudioFrame = -1;
+    setStatus(state, "Reset all block runtime state");
+}
+
 void refreshOutputAudio(UiState &state) {
     if (state.project.audio.path.empty() && !state.clip.valid()) return;
     applyImportedAudio(state, false);
@@ -620,9 +635,15 @@ void refreshShaderPorts(UiState &state, Node &node, bool force) {
     const auto it = state.shaderPortKey.find(node.id);
     if (!force && it != state.shaderPortKey.end() && it->second == path) return;
     state.shaderPortKey[node.id] = path;
+    std::vector<std::string> previousPorts;
+    previousPorts.reserve(node.inputPorts().size());
+    for (const PortDesc &port : node.inputPorts()) previousPorts.push_back(port.name);
     std::string error;
     if (!Registry::applyShaderPorts(node, state.renderer.shaders(), &error)) {
         setStatus(state, "Shader inputs: " + error, true);
+    } else {
+        state.project.graph.remapInputLinks(node.id, previousPorts);
+        state.previewEvaluation.reset();
     }
 }
 
@@ -667,6 +688,7 @@ void stopPlayback(UiState &state) {
 
 void newProject(UiState &state) {
     state.project.resetToDefault(&state.renderer.shaders());
+    resetProjectRenderState(state);
     selectNode(state, state.project.graph.videoSinkNodeId());
     state.playhead = 0.0;
     state.playing = false;
@@ -682,47 +704,55 @@ void newProject(UiState &state) {
 // ---- async audio loading ---------------------------------------------------
 
 // Decodes a clip and derives everything the editor needs from it. Runs on the
-// audio worker thread (or inline when the preference is off), touching only the
-// task it is given, so no editor state is shared between threads.
-void decodeAudioTask(UiState::AudioLoadTask &task, const std::string &path, int sampleRate) {
+// audio worker thread (or inline when the preference is off), touching only its
+// result so no editor state is shared between threads.
+UiState::AudioLoadResult decodeAudioTask(const std::string &path, int sampleRate,
+                                         int channels) {
+    UiState::AudioLoadResult result;
     std::vector<float> samples;
-    int channels = 0;
-    if (!ffmpeg::decodeAudioFloat(path, sampleRate, &channels, &samples, &task.error)) return;
+    int decodedChannels = 0;
+    if (!ffmpeg::decodeAudioFloat(path, sampleRate, channels, &decodedChannels, &samples,
+                                  &result.error)) {
+        return result;
+    }
     auto buffer = std::make_shared<AudioBuffer>();
-    buffer->channels = std::max(1, channels);
+    buffer->channels = std::max(1, decodedChannels);
     buffer->sampleRate = sampleRate;
     buffer->samples = std::move(samples);
     buffer->frameCount =
         static_cast<long long>(buffer->samples.size()) / std::max(1, buffer->channels);
-    task.analysis = analyzeAudio(*buffer, AnalysisSettings{}, {}, buffer);
+    result.analysis = analyzeAudio(*buffer, AnalysisSettings{}, {}, buffer);
     // Peak of the decoded clip: the passthrough ADC -> DAC check needs it to
     // know whether the DAC's clamp could change a sample.
     float peak = 0.0f;
     for (const float sample : buffer->samples) peak = std::max(peak, std::fabs(sample));
-    task.peak = peak;
-    AudioClip::computeOverview(*buffer, 4096, &task.overviewMin, &task.overviewMax);
-    task.path = path;
-    task.buffer = std::move(buffer);
+    result.peak = peak;
+    AudioClip::computeOverview(*buffer, 4096, &result.overviewMin, &result.overviewMax);
+    result.path = path;
+    result.buffer = std::move(buffer);
+    return result;
 }
 
-// Joins the worker (if one is running) and drops whatever it produced.
+// Drops the active load without joining it. Its future is reaped in a later
+// frame (or waited on once, at application shutdown), so replacing media stays
+// responsive even while ffmpeg is still decoding the previous file.
 void abandonAudioLoad(UiState &state) {
-    if (state.audioLoad.worker.joinable()) state.audioLoad.worker.join();
+    state.audioLoad.job.abandon();
     state.audioLoad.reset();
     state.audioLoading = false;
 }
 
 // Moves a finished task into the editor. The clip takes ownership of the buffer;
 // the caller resets the task afterwards.
-bool adoptAudioLoad(UiState &state, UiState::AudioLoadTask &task, std::string *error) {
-    if (!task.error.empty()) {
-        if (error) *error = task.error;
+bool adoptAudioLoad(UiState &state, UiState::AudioLoadResult &result, std::string *error) {
+    if (!result.error.empty()) {
+        if (error) *error = result.error;
         return false;
     }
-    state.clip.adopt(task.path, task.buffer, std::move(task.overviewMin),
-                     std::move(task.overviewMax));
-    state.analysis = task.analysis;
-    state.project.audio.peak = task.peak;
+    state.clip.adopt(result.path, result.buffer, std::move(result.overviewMin),
+                     std::move(result.overviewMax));
+    state.analysis = result.analysis;
+    state.project.audio.peak = result.peak;
     return true;
 }
 
@@ -730,18 +760,22 @@ bool adoptAudioLoad(UiState &state, UiState::AudioLoadTask &task, std::string *e
 // Called once per frame; the timeline and the preview stay greyed out until it
 // has something to show.
 void pollAudioLoad(UiState &state) {
+    state.audioLoad.job.reap();
     if (!state.audioLoading) return;
     UiState::AudioLoadTask &task = state.audioLoad;
-    if (task.worker.joinable() && !task.finished.load(std::memory_order_acquire)) return;
-    if (task.worker.joinable()) task.worker.join();
+    if (!task.job.ready()) return;
+    UiState::AudioLoadResult result = task.job.take();
     std::string error;
-    const bool ok = adoptAudioLoad(state, task, &error);
+    const bool ok = adoptAudioLoad(state, result, &error);
+    const bool preserveCurrent = task.preserveCurrentOnError;
     std::function<void(UiState &)> onDone = std::move(task.onDone);
     task.reset();
     state.audioLoading = false;
     if (!ok) {
-        state.clip.clear();
-        state.analysis.reset();
+        if (!preserveCurrent) {
+            state.clip.clear();
+            state.analysis.reset();
+        }
         setStatus(state, "Could not load the audio: " + error, true);
         showMessage(state, "Could not load audio", error, true);
         return;
@@ -750,18 +784,21 @@ void pollAudioLoad(UiState &state) {
 }
 
 // Starts a load: on the worker thread when "Async audio loading" is on, inline
-// otherwise. A load still in flight is finished and dropped first, so two quick
-// drops cannot race for the clip.
-void startAudioLoad(UiState &state, const std::string &path, int sampleRate,
-                    std::function<void(UiState &)> onDone) {
+// otherwise. A load still in flight is abandoned without blocking, so two quick
+// drops cannot race for the clip or freeze the editor.
+void startAudioLoad(UiState &state, const std::string &path, int sampleRate, int channels,
+                    std::function<void(UiState &)> onDone, bool preserveCurrentOnError = false) {
     abandonAudioLoad(state);
+    state.audioLoad.preserveCurrentOnError = preserveCurrentOnError;
     if (!state.preferences.asyncAudioLoad) {
-        decodeAudioTask(state.audioLoad, path, sampleRate);
+        UiState::AudioLoadResult result = decodeAudioTask(path, sampleRate, channels);
         std::string error;
-        if (!adoptAudioLoad(state, state.audioLoad, &error)) {
+        if (!adoptAudioLoad(state, result, &error)) {
             state.audioLoad.reset();
-            state.clip.clear();
-            state.analysis.reset();
+            if (!preserveCurrentOnError) {
+                state.clip.clear();
+                state.analysis.reset();
+            }
             setStatus(state, "Could not load the audio: " + error, true);
             showMessage(state, "Could not load audio", error, true);
             return;
@@ -770,46 +807,47 @@ void startAudioLoad(UiState &state, const std::string &path, int sampleRate,
         if (onDone) onDone(state);
         return;
     }
-    // The worker only writes into its task; `finished` is stored with release
-    // semantics so pollAudioLoad sees everything that came before it.
-    UiState::AudioLoadTask *task = &state.audioLoad;
-    task->onDone = std::move(onDone);
+    state.audioLoad.onDone = std::move(onDone);
     state.audioLoading = true;
-    task->worker = std::thread([task, path, sampleRate]() {
-        decodeAudioTask(*task, path, sampleRate);
-        task->finished.store(true, std::memory_order_release);
+    state.audioLoad.job.start([path, sampleRate, channels]() {
+        try {
+            return decodeAudioTask(path, sampleRate, channels);
+        } catch (const std::exception &exception) {
+            UiState::AudioLoadResult result;
+            result.path = path;
+            result.error = std::string("background audio load failed: ") + exception.what();
+            return result;
+        }
     });
 }
 
 void loadAudioFile(UiState &state, const std::string &path) {
     // Guard rails: material this large cannot be analysed and previewed in real
     // time, so it is rejected up front with an explanation.
-    constexpr double kMaxMegabytes = 100.0;
-    constexpr int kMaxSampleRate = 192000;
     std::error_code sizeError;
     const auto fileSize = std::filesystem::file_size(path, sizeError);
     if (!sizeError) {
         const double megabytes = static_cast<double>(fileSize) / (1024.0 * 1024.0);
-        if (megabytes > kMaxMegabytes) {
+        if (megabytes > kMaxImportedAudioMegabytes) {
             char text[320];
             std::snprintf(text, sizeof(text),
                           "%s is %.1f MB.\n\nThe limit is %.0f MB: larger files cannot be "
                           "decoded, analysed and previewed in real time.",
                           std::filesystem::path(path).filename().string().c_str(), megabytes,
-                          kMaxMegabytes);
+                          kMaxImportedAudioMegabytes);
             showMessage(state, "File too large", text, true);
             return;
         }
     }
     const MediaInfo probe = ffmpeg::probe(path);
-    if (probe.ok && probe.sampleRate > kMaxSampleRate) {
+    if (probe.ok && probe.sampleRate > kMaxImportedAudioSampleRate) {
         char text[320];
         std::snprintf(text, sizeof(text),
                       "%s is %d Hz.\n\nThe limit is %d Hz: higher sample rates cannot be "
                       "analysed and previewed in real time. Resample it first, for example:\n"
                       "ffmpeg -i in.flac -ar 48000 out.flac",
                       std::filesystem::path(path).filename().string().c_str(), probe.sampleRate,
-                      kMaxSampleRate);
+                      kMaxImportedAudioSampleRate);
         showMessage(state, "Sample rate too high", text, true);
         return;
     }
@@ -817,23 +855,45 @@ void loadAudioFile(UiState &state, const std::string &path) {
     // The clip is decoded at the rate it was recorded at, so nothing is
     // resampled on import and the analysis sees the original spectrum. Only the
     // output rate is fixed by the project (48 kHz by default).
-    const int decodeRate = std::clamp(probe.ok && probe.sampleRate > 0 ? probe.sampleRate : 48000,
-                                      8000, kMaxSampleRate);
+    const int decodeRate =
+        std::clamp(probe.ok && probe.sampleRate > 0 ? probe.sampleRate : 48000, 8000,
+                   kMaxImportedAudioSampleRate);
+    const int decodeChannels =
+        importedAudioChannels(probe.ok ? probe.channels : state.project.audio.channels);
+    if (probe.ok &&
+        decodedAudioExceedsBudget(probe.duration, decodeRate, decodeChannels)) {
+        char text[384];
+        std::snprintf(text, sizeof(text),
+                      "%s would decode to %.0f MB at %d Hz and %d channels.\n\nThe limit is "
+                      "%.0f MB of 32-bit float PCM: this compressed file is small enough on "
+                      "disk, but its decoded samples are too large to analyse and preview.",
+                      std::filesystem::path(path).filename().string().c_str(),
+                      static_cast<double>(estimatedDecodedAudioBytes(
+                          probe.duration, decodeRate, decodeChannels)) /
+                          (1024.0 * 1024.0),
+                      decodeRate, decodeChannels,
+                      static_cast<double>(kMaxDecodedAudioBytes) / (1024.0 * 1024.0));
+        showMessage(state, "Decoded audio too large", text, true);
+        return;
+    }
     state.playing = false;
     resetMonitor(state);
-    state.project.audio.path = path;
-    state.project.audio.codec = probe.codec;
-    state.project.audio.bitRate = probe.bitRate;
-    state.project.audio.transcodedAac = false;
-    state.project.audio.fileSize = static_cast<long long>(fileSize);
+    resetProjectRenderState(state);
+    MediaRef imported;
+    imported.path = path;
+    imported.codec = probe.codec;
+    imported.bitRate = probe.bitRate;
+    imported.fileSize = static_cast<long long>(fileSize);
     setStatus(state, "Loading " + std::filesystem::path(path).filename().string() + "...");
     // The decode, the analysis and the derived values run on the audio worker
     // when "Async audio loading" is on; the timeline and the preview grey out
     // until pollAudioLoad adopts the clip and this completion step runs.
-    startAudioLoad(state, path, decodeRate, [](UiState &s) {
-        s.project.audio.duration = s.clip.duration();
-        s.project.audio.sampleRate = s.clip.sampleRate();
-        s.project.audio.channels = s.clip.channels();
+    startAudioLoad(state, path, decodeRate, decodeChannels, [imported](UiState &s) {
+        if (!s.clip.buffer() ||
+            !applyImportedMedia(s.project, imported, *s.clip.buffer())) {
+            setStatus(s, "Could not install the decoded audio", true);
+            return;
+        }
         // Follow the imported media: same codec family and bitrate when this
         // ffmpeg build can carry it, otherwise an AAC conversion the first export
         // that can mux it runs (prepareEmbeddedAudio).
@@ -848,7 +908,7 @@ void loadAudioFile(UiState &state, const std::string &path) {
                       s.analysis ? static_cast<int>(s.analysis->frames.size()) : 0,
                       audioNote.empty() ? "" : "  -  export audio ", audioNote.c_str());
         setStatus(s, message);
-    });
+    }, true);
 }
 
 void selectNode(UiState &state, int nodeId) {
@@ -1013,28 +1073,53 @@ void loadProjectFile(UiState &state, const std::string &path) {
         return;
     }
     state.project = loaded;
+    resetProjectRenderState(state);
+    // Project switches never inherit the previous project's decoded samples,
+    // even while the newly referenced media is still loading.
+    state.clip.clear();
+    state.analysis.reset();
     state.shaderPortKey.clear();
     for (Node &node : state.project.graph.nodes) refreshShaderPorts(state, node, true);
     state.projectDirectory = Project::directoryOf(path);
     state.selectedNode = state.project.view.selectedNode;
     if (!state.project.audio.path.empty()) {
-        // Projects remember the media's own rate; fall back to the documented
-        // default for projects saved before the field existed.
+        // Probe the actual media instead of trusting potentially stale saved
+        // metadata. The old values remain only as a fallback for unknown streams.
+        const MediaInfo probe = ffmpeg::probe(state.project.audio.path);
         const int mediaRate =
-            state.project.audio.sampleRate > 0 ? state.project.audio.sampleRate : 48000;
-        // The graph is live immediately; the clip (decode, analysis, peak and
-        // timeline overview) arrives through the loader, which greys the timeline
-        // and the preview out while it runs.
-        const std::string status = path;
-        startAudioLoad(state, state.project.audio.path, mediaRate, [status](UiState &s) {
-            // The peak is derived, so a freshly opened project measures it again.
-            // The saved output settings are the user's, so they are kept; the
-            // AAC conversion the project was saved with is only planned here and
-            // runs at the first export (prepareEmbeddedAudio).
-            if (s.project.audio.transcodedAac) applyImportedAudio(s, true);
-            resetMonitor(s);
-            setStatus(s, "Opened " + status);
-        });
+            probe.ok && probe.sampleRate > 0
+                ? std::clamp(probe.sampleRate, 8000, kMaxImportedAudioSampleRate)
+                : (state.project.audio.sampleRate > 0 ? state.project.audio.sampleRate : 48000);
+        const int mediaChannels =
+            importedAudioChannels(probe.ok ? probe.channels : state.project.audio.channels);
+        if (probe.ok &&
+            decodedAudioExceedsBudget(probe.duration, mediaRate, mediaChannels)) {
+            showMessage(state, "Decoded audio too large",
+                        "This project references audio that expands beyond the decoded PCM "
+                        "memory limit. The graph is open, but the media was not loaded.", true);
+        } else {
+            // The graph is live immediately; the clip (decode, analysis, peak
+            // and timeline overview) arrives through the loader, which greys
+            // the timeline and the preview out while it runs.
+            const std::string status = path;
+            startAudioLoad(state, state.project.audio.path, mediaRate, mediaChannels,
+                           [status, probe](UiState &s) {
+                // The peak is derived, so a freshly opened project measures it
+                // again. Saved output settings remain the user's; AAC conversion
+                // is still only planned and runs on the first compatible export.
+                if (probe.ok) {
+                    applyMediaProbe(s.project.audio, s.clip.duration(), s.clip.sampleRate(),
+                                    s.clip.channels(), probe.codec, probe.bitRate,
+                                    probe.fileSize);
+                } else {
+                    applyMediaProbe(s.project.audio, s.clip.duration(), s.clip.sampleRate(),
+                                    s.clip.channels(), {}, 0, -1);
+                }
+                if (s.project.audio.transcodedAac) applyImportedAudio(s, true);
+                resetMonitor(s);
+                setStatus(s, "Opened " + status);
+            });
+        }
     } else {
         state.clip.clear();
         state.analysis.reset();
@@ -1371,6 +1456,13 @@ void renderPreviewFrame(UiState &state) {
     ctx.analysis = state.analysis;
     ctx.offline = false;
 
+    char sourceKey[96];
+    std::snprintf(sourceKey, sizeof(sourceKey), "%p|%p|%d|%d",
+                  static_cast<const void *>(ctx.audio.get()),
+                  static_cast<const void *>(ctx.analysis.get()), ctx.width, ctx.height);
+    const std::string evaluationKey = monitorRenderKey(state) + "|" + sourceKey;
+    if (!state.previewEvaluation.shouldEvaluate(ctx.frame, evaluationKey)) return;
+
     std::string error;
     state.previewImage = state.renderer.renderFrame(state.project.graph, ctx, &error);
     state.lastRenderMs = state.renderer.stats().frameMs;
@@ -1432,6 +1524,8 @@ void performExport(UiState &state) {
         setStatus(state, "The audio is still loading - try the export again in a moment", true);
         return;
     }
+    const bool resumePlayback = state.playing;
+    if (resumePlayback) pausePlayback(state);
 
     // The in-memory AAC conversion is deferred from project open to the first
     // export that can mux the result (prepareEmbeddedAudio). It takes seconds on
@@ -1462,16 +1556,18 @@ void performExport(UiState &state) {
     const bool ok = Exporter::run(
         state.renderer, state.project, request, state.clip.buffer(), state.analysis,
         [&](const ExportProgress &progress) {
-            state.exportProgress =
-                progress.frameCount > 0
-                    ? static_cast<float>(progress.frame) / static_cast<float>(progress.frameCount)
-                    : 0.0f;
-            char status[192];
-            std::snprintf(status, sizeof(status),
-                          "frame %d/%d  -  %.1f fps  -  eta %.0f s  -  render %.1f ms",
-                          progress.frame, progress.frameCount, progress.fps,
-                          std::max(0.0, progress.remaining), progress.renderMs);
-            state.exportStatus = status;
+            if (progress.status == "audio" && progress.audioSampleCount > 0) {
+                state.exportProgress =
+                    static_cast<float>(progress.audioSample) /
+                    static_cast<float>(progress.audioSampleCount);
+            } else {
+                state.exportProgress =
+                    progress.frameCount > 0
+                        ? static_cast<float>(progress.frame) /
+                              static_cast<float>(progress.frameCount)
+                        : 0.0f;
+            }
+            state.exportStatus = Exporter::progressText(progress);
             // Updated before the redraw throttle so the bars show the frame the
             // export is actually on, not the frame of the last redraw.
             state.playhead = std::clamp(
@@ -1492,10 +1588,14 @@ void performExport(UiState &state) {
 
             const double now = GetTime();
             // A Self Reference has to update once per exported frame to stay
-            // smooth, so the editor is redrawn for every frame while one is in
-            // the graph; otherwise the 12 Hz progress redraw stays in place.
+            // useful, but synchronising the full editor at 60 Hz starves the
+            // exporter's PBO/NVENC pipeline. Cap that interactive mirror at
+            // 30 Hz and keep ordinary progress redraws at 10 Hz.
             const bool wantsMirror = graphNeedsScreenCapture(state.project.graph);
-            if (!wantsMirror && now - lastDraw < 0.08 &&
+            const double drawInterval =
+                wantsMirror ? std::max(1.0 / 30.0, 1.0 / std::max(1.0, state.project.video.fps))
+                            : 0.10;
+            if (now - lastDraw < drawInterval &&
                 progress.frame != progress.frameCount) {
                 return;
             }
@@ -1516,6 +1616,7 @@ void performExport(UiState &state) {
     state.exportProgress = 0.0f;
     state.exportStatus.clear();
     state.playhead = playheadBefore;
+    if (resumePlayback && state.clip.valid()) startPlayback(state);
     if (cancelled) {
         setStatus(state, "Export cancelled", true);
     } else if (!ok) {
@@ -1792,7 +1893,14 @@ int runApp(int argc, char **argv) {
                 }
             }
             if (state.playing) {
-                state.playhead += GetFrameTime();
+                if (!state.clip.liveStreamActive() && state.clip.previewPlaying()) {
+                    // A decoded source is the clock for picture and sound. Using
+                    // wall time independently here let hitches accumulate drift.
+                    state.playhead =
+                        state.project.playheadForClipPosition(state.clip.previewPosition());
+                } else {
+                    state.playhead += GetFrameTime();
+                }
                 if (state.playhead >= duration) {
                     if (state.loopPlayback) {
                         state.playhead = 0.0;
@@ -1807,7 +1915,8 @@ int runApp(int argc, char **argv) {
                 }
             }
         } else if (state.clip.previewPlaying()) {
-            state.playhead = std::max(0.0, state.clip.previewPosition() - state.project.video.trimStart);
+            state.playhead =
+                state.project.playheadForClipPosition(state.clip.previewPosition());
         }
         }
 
@@ -1974,6 +2083,7 @@ int runApp(int argc, char **argv) {
 
     // Joins a worker that is still decoding (its result is dropped).
     abandonAudioLoad(state);
+    state.audioLoad.job.waitAll();
     state.clip.clear();
     if (state.editorTarget.texture.id != 0) {
         UnloadRenderTexture(state.editorTarget);

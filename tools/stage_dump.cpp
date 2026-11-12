@@ -18,6 +18,7 @@
 #include "core/Registry.h"
 #include "dsp/Analysis.h"
 #include "dsp/AudioClip.h"
+#include "export/FFmpeg.h"
 #include "raylib.h"
 #include "render/FrameReadback.h"
 #include "render/ShaderLibrary.h"
@@ -54,6 +55,7 @@ int main(int argc, char **argv) {
     Project project;
     std::string mediaPath = audio;
     int mediaRate = 48000;
+    int mediaChannels = 2;
     if (projectMode) {
         ShaderLibrary shaders;
         const std::string directory = Project::directoryOf(audio);
@@ -66,8 +68,15 @@ int main(int argc, char **argv) {
         }
         mediaPath = project.audio.path;
         mediaRate = project.audio.sampleRate > 0 ? project.audio.sampleRate : 48000;
+        mediaChannels = importedAudioChannels(project.audio.channels);
+    } else {
+        const MediaInfo probe = ffmpeg::probe(mediaPath);
+        if (probe.ok) {
+            mediaChannels = importedAudioChannels(probe.channels);
+            if (probe.sampleRate > 0) mediaRate = probe.sampleRate;
+        }
     }
-    if (!clip.load(mediaPath, mediaRate, &error)) {
+    if (!clip.load(mediaPath, mediaRate, &error, mediaChannels)) {
         std::printf("audio load failed: %s\n", error.c_str());
         return 1;
     }

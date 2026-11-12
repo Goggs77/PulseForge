@@ -97,6 +97,70 @@ void Node::ensureParams(const NodeDef &definition) {
     params = std::move(merged);
 }
 
+void Node::resetSignalState() {
+    outputs.clear();
+    inputScratch.clear();
+    lastEvalMs = 0.0;
+    status.clear();
+    runtimeState.clear();
+    runtimeAnalysis.reset();
+    runtimeAnalysisKey.clear();
+    audioRenderOutput.reset();
+    audioRenderStart = -1;
+    audioRenderFrames = 0;
+    audioRenderKey.clear();
+    audioRenderWrite = -1;
+    historyA.clear();
+    historyB.clear();
+    historyCount = 0;
+    triggerPrevious.clear();
+    pulseLastCell = 0;
+    pulseCellValid = false;
+    counterValue = 0;
+    counterModulus = 0;
+    ringValues.clear();
+    ringHead = 0;
+    ringCount = 0;
+    ringSum = 0.0;
+    ringEvalSerial = 0;
+    ringCapacity = 0;
+    ringBaseSpeed = 0.5f;
+    ringPhaseOffset = 0.0f;
+    ringPhase = 0.0;
+    ringVisualFrame = -1;
+    ringRateResolved = false;
+    ringAtAudioRate = false;
+    ringSampleRate = 0;
+    filterEvalSerial = 0;
+    filterMode = 0;
+    filterBaseCutoff = 4.0f;
+    filterBaseResonance = 0.707f;
+    filterZ1 = 0.0;
+    filterZ2 = 0.0;
+    meterEvalSerial = 0;
+    meterMode = 0;
+    meterRelease = 0.55f;
+    meterAverage = 0.0;
+    meterPeak = 0.0;
+    meterVisualFrame = -1;
+    waveHistory.clear();
+    waveHead = 0;
+    waveCount = 0;
+    waveEndFrame = -1;
+    runsAudioRate = false;
+    publishReadouts = true;
+}
+
+bool Node::triggerStruck(size_t port, const std::vector<Value> &inputs) {
+    if (triggerPrevious.size() < inputs.size()) triggerPrevious.resize(inputs.size(), 0.0f);
+    const float current =
+        port < inputs.size() && isScalarLikePort(inputs[port].type) ? inputs[port].scalar : 0.0f;
+    const float previous = triggerPrevious[port];
+    const bool struck = previous < 1.0f && current >= 1.0f;
+    triggerPrevious[port] = current;
+    return struck;
+}
+
 void Node::pushHistory(std::vector<float> &buffer, float value, int capacity) {
     if (capacity <= 0) return;
     if (static_cast<int>(buffer.size()) != capacity) {

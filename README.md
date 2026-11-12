@@ -30,11 +30,11 @@ The app is still in early stages, so expect minor bugs and glitches.
 ## What it does
 
 - **Any\* input format.** Audio is decoded through ffmpeg, so wav/mp3/flac/ogg/
-  m4a/opus/aiff/... all work, at any sample rate or channel count. The clip is
+  m4a/opus/aiff/... all work, at any sample rate and with up to 8 channels. The clip is
   decoded once to 32-bit float for analysis and preview, **at the rate it was
-  recorded at** (nothing is resampled on import). Files above 100 MB or
-  192 kHz are rejected with an explanation, and the export rate is a project
-  setting that defaults to 48 kHz.
+  recorded at** (nothing is resampled on import). Files above 100 MB,
+  192 kHz, or 512 MB of decoded 32-bit PCM are rejected with an explanation, and
+  the export rate is a project setting that defaults to 48 kHz.
 - **Imported audio keeps its quality.** The import sets the export encoder and
   bitrate to match the source (mp3 stays libmp3lame at the same kbps, flac stays
   flac, opus stays libopus in containers that carry it...). When this ffmpeg
@@ -46,13 +46,16 @@ The app is still in early stages, so expect minor bugs and glitches.
   neither importing nor opening a project pays for it.
 - **Visualized Programmable pipeline.** A flow graph of blocks with typed ports.
   Connections are type-checked and cycles are rejected.
+  A **Trigger** is a distinct graph-port intent but a Scalar alias at runtime, so
+  trigger pulses can be mixed with ordinary Scalar nodes. Trigger inputs fire on
+  the rising edge from `< 1` to `>= 1`.
 - **GPU rendering.** Blocks render through OpenGL 3.3 render targets. Shader
   blocks run your own `.glsl` files, while Spectrum uses one of the built-in
   effects or one of the migrated Geometry elements (radial bars, bar spectrum,
   waveform ring, waveform line).
-- **Real automation.** Every automation block owns a keyframed curve that you
-  edit inside the block itself, with a unipolar (0..1) / bipolar (-1..1) switch,
-  and drive any scalar input, including other modulation blocks.
+- **Real automation.** Every automation block owns a keyframed curve edited in
+  the Inspector over an opaque waveform bed, with a unipolar (0..1) / bipolar
+  (-1..1) switch, and drive any scalar input, including other modulation blocks.
 - **Real export.** Frames are rendered off-screen at the project resolution and
   piped to ffmpeg as raw RGBA, so MP4/H.264, WebM/VP9, MKV, MOV and AVI all work
   with a single code path. The soundtrack is whatever is patched into the
@@ -61,7 +64,8 @@ The app is still in early stages, so expect minor bugs and glitches.
   other processing chain is rendered by the graph first. An unconnected Audio
   Output exports a silent video.
 - **Drag and drop.** Drop an audio file or a `.pforge` project onto the window.
-  Audio above 100 MB or above 192 kHz is refused with an explanation,
+  Audio above 100 MB compressed, above 192 kHz, or above 512 MB decoded is
+  refused with an explanation,
   I guess realtime for this kind of quality is absurd,
   but you can remove this for experiments.
 - **Preferences.** A preferences dialog holds the theme palette and the GUI
@@ -144,7 +148,8 @@ Interaction:
 
 - **Palette** - click a block to add it to the canvas.
 - **Canvas** - drag a block by its header, drag from an output port to an input
-  port of the same colour to connect, right-click an input port to disconnect,
+  port of the same colour (Scalar and Trigger are interchangeable), right-click
+  an input port to disconnect,
   wheel to zoom, middle-drag (or space+drag) to pan, `Del` to delete the
   selected block. Blocks that carry a live signal draw it in their own body:
 
@@ -155,6 +160,7 @@ Interaction:
   | Frequency Band | scrolling input/output bar with current-value markers |
   | LFO | one cycle of the waveform with a pivot travelling along it |
   | Automation | the keyframed curve with a pivot travelling along it |
+  | Modulo Counter | a ring divided into *Modulus* sections with the active value highlighted |
 
   The previews read the same analysis and evaluation results the renderer uses,
   so what they show is what drives the video. They are deliberately cheap: the
@@ -162,13 +168,19 @@ Interaction:
   are sampled at 72 points, and each series is emitted as a single batched draw.
 - **Preview** - play/pause, stop, loop, and a resolution scale that only affects
   the interactive preview, never the export.
-- **Timeline** - click/drag in the ruler or waveform to scrub.
+- **Timeline** - click/drag in the ruler or waveform to scrub. Every Automation
+  gets a scrolling lane that graphs its curve and keys; Loop repeats are shown,
+  and Slice gains two frame-snapped Start/Finish handles.
 - **Inspector** - with a block selected it shows that block's parameters grouped
   by section; with nothing selected it shows project metadata (resolution, frame
   rate, duration, output format) and the audio file. Resolution uses exact
-  numeric entry rather than sliders. `Automation` blocks show their curve here:
-  click to add a key, drag to move (a key stops at the key before and after it,
-  so a drag never reorders the curve), right-click to delete.
+  numeric entry rather than sliders. `Automation` blocks show their curve over
+  the corresponding audio section: click to add a key, drag to move (a key stops
+  at the key before and after it, so a drag never reorders the curve), and
+  right-click a key to edit its exact time/value, delete it, or choose the
+  incoming segment's easing. Easing families are Linear, Quadratic, Cubic, Sine,
+  Exponential and Spring (plus Step for legacy projects), with IN, OUT and INOUT
+  modes where applicable.
 
 Shortcuts: `Space` play/pause, `Ctrl+S` save, `Ctrl+O` open, `Ctrl+N` new,
 `Ctrl+E` export, `Ctrl+,` (or `F2`) preferences, `Del` delete block,
@@ -194,10 +206,15 @@ The **Prefs** button (or `Ctrl+,`) opens a dialog with:
 - **Async audio loading** - on by default. Decoding, analysing and measuring an
   imported clip happens on a worker thread, so the graph appears immediately and
   the timeline and the preview stay greyed out ("Loading audio...") until the
-  clip is ready. Turn it off to load inline instead.
+  clip is ready. Dropping another file abandons the old decode without waiting
+  for it. Turn it off to load inline instead.
 - **Editor frame cap** - 0 to 240 fps, 60 by default. The editor redraws itself
   every frame (it is immediate mode), so this is the knob that decides how much
   CPU and GPU it may spend; 0 lets it run as fast as its work allows.
+- **Block state** - *Reset all state* pauses playback, clears Ringbuffer contents
+  and phase, Filter memory, Trigger edge history, Beat Pulse history, Modulo
+  Counter values, meter histories and renderer feedback. Parameters and unsaved
+  project edits are preserved.
 - **Project information and metadata** - project name, target resolution,
   target frame rate, duration (following the audio or fixed), output container,
   codec pair, quality (CRF), audio bitrate, output sample rate (48 kHz by
@@ -299,7 +316,7 @@ opened.
 | Block | Inputs | Outputs | Notes |
 | --- | --- | --- | --- |
 | Time Source | - | Time, Frame, Progress, Beat | Video timing: seconds, frame index, 0..1 progress, beat phase |
-| Beat Pulse | Tempo, Decay, Offset | Pulse | Decaying trigger on a musical division; the tempo input shifts the rate by octaves, decay scales and offset nudges the phase (0.25 s per unit) |
+| Beat Pulse | Tempo, Decay, Offset | Pulse, Trigger | Decaying envelope plus a one-evaluation Trigger on each musical division; the tempo input shifts the rate by octaves, decay scales and offset nudges the phase (0.25 s per unit) |
 
 ### DSP
 
@@ -351,10 +368,11 @@ input on **Geometry**.
 | Block | Inputs | Outputs | Notes |
 | --- | --- | --- | --- |
 | LFO | Phase, Frequency, Amplitude, Offset | Value | sine/triangle/saw/square/random, free-running or tempo-synced; the frequency input shifts by octaves, amplitude scales and offset is added |
-| Automation | Depth, Offset | Value | Keyframed curve edited in the block; unipolar 0..1 or bipolar -1..1, with modulatable depth/offset. Slice mode places the curve on a Start..Finish window drawn on the timeline (two draggable handles, colour-coded per automation, lanes scroll when they do not all fit): before Start the output holds the curve's first value, after Finish its last one, and a Start dragged past the Finish plays the curve backwards. Slice takes precedence over Loop |
-| Amount / VCA | In, Amount, Gain, Offset | Out | Scales a signal by a constant or by a second modulation input, with quantising; gain scales and offset is added |
-| Ringbuffer | In, Speed, Phase offset | Input, Average, Buffer | Records the scalar into an O(1) loop buffer. At video rate *Size* is 2..1024 samples; on an ADC-driven branch it switches to *Size (s)* and allocates `seconds x sample rate`. *Speed* is loops/second with octave modulation; *Phase offset* shifts the read head and resets predictably when the buffer enters an audio-rate path without changing the running phase. `Input` is the live value, `Average` the running average and `Buffer` the sample under the read pointer |
-| Signal Filter | In, Cutoff, Resonance | Out | Zero-latency RBJ biquad in low pass, high pass or band pass. On ADC-driven branches it processes every audio sample, with playback paused or not; outside one it filters modulation at video rate. Its response plot follows the actual evaluation rate, and cutoff/resonance remain editable live |
+| Automation | Depth, Offset | Value | Keyframed curve edited in the Inspector; unipolar 0..1 or bipolar -1..1, with modulatable depth/offset. The curve is drawn over the matching audio section. Every automation has a timeline lane showing its curve and keys: full-timeline curves span the ruler, Loop shows repeated cycles, and Slice draws a colour-coded Start..Finish window with two draggable handles. Before Start the output holds the curve's first value, after Finish its last one, and a Start dragged past the Finish plays the curve backwards. Slice takes precedence over Loop |
+| Amount / VCA | In, Amount, Gain, Offset | Out | Crossfades the dry input with a wet chain: Gain in dB (`-96 dB` acts as `-inf`, maximum `+36 dB`), a blend towards signed `cbrt(x)`, offset, then optional quantising. Amount `0` is fully dry and `1` fully wet; Gain and Offset only affect the wet branch |
+| Ringbuffer | In, Speed, Phase offset, Clean, Reset Phase | Input, Average, Buffer | Records the scalar into an O(1) loop buffer. At video rate *Size* is 2..1024 samples; on an ADC-driven branch it switches to *Size (s)* and allocates `seconds x sample rate`. *Speed* is loops/second with octave modulation; *Phase offset* shifts the read head. Clean zeroes and restarts the stored signal; Reset Phase sets the internal read phase to zero while leaving Inspector parameters untouched |
+| Signal Filter | In, Cutoff, Resonance, Impulse | Out | Zero-latency RBJ biquad in low pass, high pass or band pass. On ADC-driven branches it processes every audio sample; outside one it filters modulation at video rate. Triggering Impulse adds +1 to exactly one filtered sample, giving the filter's discrete impulse response |
+| Modulo Counter | Step | Value | Retains an integer in `0..modulus-1`. A rising Trigger edge adds one and wraps at the Inspector-only *Modulus* value (2..64). The block draws the modulus as ring sections with the current integer in the centre |
 
 Modulated parameters are live: the inspector handles (and the Signal Filter's
 response plot, the Ringbuffer's read marker, and so on) follow the value the block
@@ -368,7 +386,7 @@ frequency axis and pivot use the rate the filter last ran with, not the frame ra
 | Block | Inputs | Outputs | Notes |
 | --- | --- | --- | --- |
 | VU / Digital Meter | In | Out | Pure pass-through. The **VU** mode is an averaging meter with analog ballistics: the rectified signal is integrated (about 100 ms up, 300 ms down, stretched to ~1.2 s by the Release knob) with 0 VU = **-18 dBFS** and a peak-hold tick. **Value graph** ignores the release and draws the raw signal and filled area; **Waveform** draws the same raw history as a line without the shaded area |
-| Guard | In | Out | Silences non-finite scalars: NaN and +/-Inf become 0. Three lamps flash for +Inf, -Inf and NaN, labelled with the matching symbols |
+| Guard | In | Out, NaN, +Inf, -Inf | Silences non-finite scalars: NaN and +/-Inf become 0. Three lamps flash for +Inf, -Inf and NaN. The matching Trigger outputs stay at 1 while that abnormal value is present and 0 otherwise |
 
 ### Render
 
@@ -381,7 +399,7 @@ frequency axis and pivot use the rate the filter last ran with, not the frame ra
 | Transform | Image, Matrix, Amount, Offset X/Y | Image | Applies a Matrix as a 2D affine transform: the top-left 2x2 is the linear part, rows 0/1 of the 3rd column are the translation (the 4th column of a 4x4 grid works too). Amount blends the matrix towards the identity and the pre-offset moves the image before the matrix acts, so a rotation or scale pivots anywhere; areas sampling outside the source fade to black |
 | Picture | Aspect, Width, Opacity | Image | Draws a picture file centred in the frame. `Raw` keeps the file's own pixel size, `Preserve height` / `Preserve width` fit the block's aspect ratio without distorting and `Stretch` forces the region. Aspect (width/height), Width (fraction of the frame) and Opacity are Scalar inputs as well as Inspector values. Stills (png, jpg, bmp, tga, psd, hdr, pnm, ...) load through raylib; gif/apng/webp are decoded frame by frame with ffmpeg and loop at the file's own rate, capped at 2048 px and 96 frames |
 | Textbox | Layer, Fg opacity, Bg opacity | Image | Draws text inside a region of the frame (X/Y/W/H as fractions) over the optional Layer image. The font is the editor's CrystalGUI font unless a .ttf/.otf is picked, and both the foreground and background colours carry their own opacity, each with a Scalar input |
-| Self Reference | - | Image | The editor's own window as an Image, refreshed once per *video* frame while previewing and exporting - a live mirror of the program that trails the graph by one frame, which is what stops the mirror from feeding back into itself. During an export the dimmed progress overlay is deliberately left out, so the Image keeps showing the pipeline (and the export redraws every frame while a mirror exists, to stay smooth); the capture itself only runs while an enabled Self Reference block is in the graph. *Hyper resolution for export* (1..4) renders the whole editor at that multiple of the window size for an export - the same layout with more pixels - so a Transform that zooms into the mirror keeps its detail; it costs one extra editor pass per exported frame and the preview never pays it |
+| Self Reference | - | Image | The editor's own window as an Image, trailing the graph by one frame to prevent feedback. Preview updates once per video frame; export updates the editor capture at up to 30 Hz so a large mirror cannot starve NVENC. During an export the dimmed progress overlay is deliberately left out of the capture. *Hyper resolution for export* (1..4) renders the whole editor at that multiple of the window size, so a Transform that zooms into the mirror keeps its detail; the preview never pays that extra pass |
 | Geometry | Layer, Scale, Rotation, X, Y | Image | Primitives only: circle, ring, polygon grid, sparks, orbit, text. Spectrum and waveform visuals live in the Spectrum block; old projects with those Geometry shapes migrate to the matching Spectrum elements on load, parameters included |
 
 ### Output
@@ -522,7 +540,9 @@ disk in between.
 
 While an export runs the timeline playhead and the preview scrub bar follow it
 frame by frame (the playhead returns to where you left it when the run ends), so
-the editor itself shows how far the render is.
+the editor itself shows how far the render is. The progress line separates graph
+render, PBO readback wait, ffmpeg pipe write and editor-callback time, which makes
+feed starvation distinguishable from NVENC load.
 
 Container presets:
 
@@ -540,8 +560,10 @@ exactly once. Anything else (Dynamics, DAC, a processed chain) makes the graph
 render the track first: it is evaluated once before the video starts, one video
 frame at a time so modulations apply, and the result is written to a temporary
 32-bit float WAV that ffmpeg muxes. A missing or unconnected Audio Output exports
-no audio track at all (`-an`). `-shortest` keeps the mux in step with the video;
-the preview monitor plays the same route, so what you hear while editing is what
+no audio track at all (`-an`). Audio padding targets the exact video duration
+with `apad=whole_dur=...` and an output `-t`; this avoids the unbounded mux queue
+created by bare `apad -shortest`.
+The preview monitor plays the same route, so what you hear while editing is what
 the export will mux.
 
 `pf_selftest` exercises this path end to end:
@@ -560,7 +582,7 @@ dependency):
 ```json
 {
   "application": "PulseForge",
-  "version": 1,
+  "version": 2,
   "name": "Untitled",
   "video":  { "width": 1920, "height": 1080, "fps": 60, "useAudioDuration": true, "duration": 30 },
   "output": { "container": "mp4", "videoCodec": "libx264", "audioCodec": "aac", "crf": 18, "preset": "medium", "audioSampleRate": 48000 },
@@ -595,7 +617,7 @@ src/
   render/  Renderer, ShaderLibrary, Geometry, FrameReadback, Palette
   export/  FFmpeg (process + pipes), Exporter           - encode and mux
   ui/      App, GraphCanvas, Timeline, Inspector, Preview, Browser, Widgets, Theme
-tools/     pf_selftest, pf_stage, pf_probe, pf_migrate - verification helpers
+tools/     pf_selftest, pf_export_probe, pf_stage, pf_probe, pf_migrate - verification helpers
 ```
 
 Evaluation is a topological walk over the graph. Each block receives its inputs
@@ -693,11 +715,18 @@ cd build/bin
 ./pf_probe.exe         # documents the render-target orientation rules
 ./pf_stage.exe selftest_input.wav 3 stage.png 1.5   # one frame of a named pipeline stage
 ./pf_stage.exe my.pforge frame.png 65.45            # one full-size frame of a real project
+./pf_export_probe.exe my.pforge probe.mp4 0 30     # phase-timed headless export
 ./pf_migrate.exe my.pforge                          # rewrite a project in the current format
 ./PulseForge.exe --shot ui.png selftest_input.wav   # headless UI capture
 ```
 
-`pf_selftest` also writes `selftest_output.mp4` which can be inspected with
+`pf_selftest` first generates, reloads and runs 45 isolated regression projects,
+one defect per project. Their `.pforge` files and per-case profiling logs are
+kept in `build/regression_samples/projects/` and
+`build/regression_samples/logs/`; [the sample index](tests/REGRESSION_SAMPLES.md)
+lists each invariant. A failure does not stop later samples.
+
+The remaining integration run writes `selftest_output.mp4` which can be inspected with
 `ffprobe`, and `pf_stage` prints the mean colour of every intermediate block so a
 broken stage is obvious at a glance.
 

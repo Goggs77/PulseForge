@@ -24,6 +24,7 @@ constexpr float kVisualHeightGraph = 52.0f;
 constexpr float kVisualHeightGuard = 46.0f;
 constexpr float kVisualHeightRing = 46.0f;
 constexpr float kVisualHeightFilter = 84.0f;
+constexpr float kVisualHeightCounter = 82.0f;
 // Sticky notes are just text: the body is sized from the wrapped line count so
 // a note is not cut off. The font is fixed (not derived from the body) so the
 // measurement and the drawing agree.
@@ -72,18 +73,22 @@ float visualStroke(const Rectangle &body, float ratio) {
                       3.0f * visualScale());
 }
 
-// Filled strip built from a column array; one draw call for the whole shape.
+// Filled strip built from absolute normalized values. The fill runs from each
+// sample to `baselineLevel`, which lets bipolar curves shade both above and
+// below their zero line instead of treating the baseline as the floor.
 void drawFilledSeries(Rectangle area, const float *values, int count, Color top, Color bottom,
-                      float floorLevel = 0.0f) {
+                      float baselineLevel = 0.0f) {
     if (count < 2) return;
-    const float baseline = area.y + area.height * (1.0f - floorLevel);
+    const float baseline = area.y + area.height * (1.0f - baselineLevel);
     rlBegin(RL_QUADS);
     for (int i = 0; i < count - 1; ++i) {
         const float x0 = area.x + area.width * static_cast<float>(i) / static_cast<float>(count - 1);
         const float x1 =
             area.x + area.width * static_cast<float>(i + 1) / static_cast<float>(count - 1);
-        const float y0 = baseline - area.height * std::clamp(values[i], 0.0f, 1.0f);
-        const float y1 = baseline - area.height * std::clamp(values[i + 1], 0.0f, 1.0f);
+        const float y0 =
+            area.y + area.height * (1.0f - std::clamp(values[i], 0.0f, 1.0f));
+        const float y1 =
+            area.y + area.height * (1.0f - std::clamp(values[i + 1], 0.0f, 1.0f));
         rlColor4ub(top.r, top.g, top.b, top.a);
         rlVertex2f(x0, y0);
         rlVertex2f(x1, y1);
@@ -236,10 +241,12 @@ void drawBandVisual(UiState &state, const Node &node, Rectangle body, float zoom
 // LFO and Automation: fixed curve with a pivot travelling along it.
 // ---------------------------------------------------------------------------
 void drawCurveVisual(UiState &state, const Node &node, Rectangle body, float zoom) {
+    (void)state;
     (void)zoom;
     const ui::Theme &t = ui::theme();
-    const Rectangle inner{body.x + ui::s(3.0f), body.y + ui::s(3.0f), body.width - ui::s(6.0f),
-                          body.height - ui::s(6.0f)};
+    const float inset = visualInset(body);
+    const Rectangle inner{body.x + inset, body.y + inset, body.width - inset * 2.0f,
+                          body.height - inset * 2.0f};
     drawVisualBackground(body);
 
     static thread_local std::vector<float> samples;
@@ -276,22 +283,39 @@ void drawCurveVisual(UiState &state, const Node &node, Rectangle body, float zoo
         pivot = static_cast<float>(node.runtimeState.count("pos") ? node.runtimeState.at("pos") : 0.0);
     }
 
-    // Mid line, the fixed curve, then the travelling pivot.
-    const float midY = inner.y + inner.height * 0.5f;
-    DrawLine(static_cast<int>(inner.x), static_cast<int>(midY), static_cast<int>(inner.x + inner.width),
-             static_cast<int>(midY), withAlpha(t.border, 0.6f));
+    // Bipolar/LFO curves fill toward their zero centre; unipolar automation
+    // grows from the bottom just like the Inspector editor.
+    const float baseline = isLfo || node.pbool("bipolar", false) ? 0.5f : 0.0f;
+    const float baselineY = inner.y + inner.height * (1.0f - baseline);
+    DrawLine(static_cast<int>(inner.x), static_cast<int>(baselineY),
+             static_cast<int>(inner.x + inner.width), static_cast<int>(baselineY),
+             withAlpha(t.border, 0.6f));
     drawFilledSeries(inner, samples.data(), kCurvePoints, withAlpha(t.accentAlt, 0.65f),
-                     withAlpha(t.accentAlt, 0.08f));
-    drawSeriesOutline(inner, samples.data(), kCurvePoints, withAlpha(t.accentAlt, 0.95f), 0.0f, 1.0f);
+                     withAlpha(t.accentAlt, 0.08f), baseline);
+    drawSeriesOutline(inner, samples.data(), kCurvePoints, withAlpha(t.accentAlt, 0.95f),
+                      0.0f, visualStroke(inner, 0.025f));
 
     const float pivotX = inner.x + inner.width * std::clamp(pivot, 0.0f, 1.0f);
-    const int index = std::clamp(static_cast<int>(std::lround(
-                                     std::clamp(pivot, 0.0f, 1.0f) * (kCurvePoints - 1))),
-                                 0, kCurvePoints - 1);
-    const float pivotY = inner.y + inner.height * (1.0f - samples[static_cast<size_t>(index)]);
-    DrawCircleV(Vector2{pivotX, midY}, ui::s(4.5f), withAlpha(t.warn, 0.35f));
-    DrawCircleV(Vector2{pivotX, pivotY}, ui::s(3.5f), t.warn);
-    DrawCircleLinesV(Vector2{pivotX, pivotY}, ui::s(3.5f), withAlpha(BLACK, 0.6f));
+    float pivotValue = 0.0f;
+    if (isAutomation) {
+        const Param *curve = node.find("curve");
+        pivotValue = curve ? curve->evalCurve(pivot) : 0.0f;
+    } else {
+        const float sample = std::clamp(pivot, 0.0f, 1.0f) *
+                             static_cast<float>(kCurvePoints - 1);
+        const int first = static_cast<int>(std::floor(sample));
+        const int second = std::min(first + 1, kCurvePoints - 1);
+        const float amount = sample - static_cast<float>(first);
+        pivotValue = lerp(samples[static_cast<size_t>(first)],
+                          samples[static_cast<size_t>(second)], amount);
+    }
+    const float pivotY =
+        inner.y + inner.height * (1.0f - std::clamp(pivotValue, 0.0f, 1.0f));
+    const float pivotRadius = visualHandle(inner, 0.08f, 3.0f, 7.0f);
+    DrawCircleV(Vector2{pivotX, baselineY}, pivotRadius * 1.35f,
+                withAlpha(t.warn, 0.35f));
+    DrawCircleV(Vector2{pivotX, pivotY}, pivotRadius, t.warn);
+    DrawCircleLinesV(Vector2{pivotX, pivotY}, pivotRadius, withAlpha(BLACK, 0.6f));
     DrawLine(static_cast<int>(pivotX), static_cast<int>(inner.y), static_cast<int>(pivotX),
              static_cast<int>(inner.y + inner.height), withAlpha(t.warn, 0.35f));
 }
@@ -527,6 +551,51 @@ void drawGuardVisual(UiState &state, const Node &node, Rectangle body, float zoo
 // ---------------------------------------------------------------------------
 // Modulation: ring buffer contents and the signal filter response
 // ---------------------------------------------------------------------------
+
+void drawModuloCounterVisual(UiState &state, const Node &node, Rectangle body, float zoom) {
+    (void)state;
+    (void)zoom;
+    const ui::Theme &t = ui::theme();
+    const float inset = visualInset(body);
+    const Rectangle inner{body.x + inset, body.y + inset, body.width - inset * 2.0f,
+                          body.height - inset * 2.0f};
+    drawVisualBackground(body);
+
+    const int modulus = std::clamp(node.pint("modulus", 8), 2, 64);
+    const int value = ((node.counterValue % modulus) + modulus) % modulus;
+    const float modulusFont = std::max(1.0f, inner.height * 0.14f);
+    const float modulusRow = modulusFont * 1.25f + inner.height * 0.04f;
+    const float ringAreaHeight = std::max(1.0f, inner.height - modulusRow);
+    const float radius =
+        std::max(0.5f, std::min(inner.width, ringAreaHeight) * 0.46f);
+    const float thickness = std::max(0.5f, radius * 0.22f);
+    const Vector2 centre{inner.x + inner.width * 0.5f, inner.y + ringAreaHeight * 0.5f};
+    const float span = 360.0f / static_cast<float>(modulus);
+    const float gap = std::min(4.0f, span * 0.22f);
+    for (int i = 0; i < modulus; ++i) {
+        const float start = -90.0f + span * static_cast<float>(i) + gap * 0.5f;
+        const float end = -90.0f + span * static_cast<float>(i + 1) - gap * 0.5f;
+        const bool active = i == value;
+        const Color colour =
+            active ? t.accent
+                   : palette::withAlpha(palette::mix(t.panelRaised, t.border, 0.45f), 0.72f);
+        DrawRing(centre, std::max(1.0f, radius - thickness), radius, start, end, 3, colour);
+        if (active) {
+            DrawRing(centre, radius + thickness * 0.12f, radius + thickness * 0.95f,
+                     start, end, 3, palette::withAlpha(t.accent, 0.28f));
+        }
+    }
+
+    char text[32];
+    std::snprintf(text, sizeof(text), "%d", value);
+    const float valueSize = std::max(1.0f, radius * 0.85f);
+    ui::drawText(Rectangle{inner.x, centre.y - valueSize * 0.58f, inner.width, valueSize * 1.1f},
+                 text, ui::pixelText(valueSize), t.text, ui::Align::Center, true);
+    std::snprintf(text, sizeof(text), "mod %d", modulus);
+    ui::drawText(Rectangle{inner.x, inner.y + ringAreaHeight, inner.width, modulusRow},
+                 text, ui::pixelText(modulusFont),
+                 palette::withAlpha(t.textDim, 0.9f), ui::Align::Center);
+}
 
 void drawRingbufferVisual(UiState &state, const Node &node, Rectangle body, float zoom) {
     (void)state;
@@ -826,6 +895,7 @@ float nodeVisualHeight(const Node &node) {
         return mode == 1 || mode == 2 ? kVisualHeightGraph : kVisualHeightVumeter;
     }
     if (node.kind == "dbg.guard") return kVisualHeightGuard;
+    if (node.kind == "mod.counter") return kVisualHeightCounter;
     if (node.kind == "mod.ringbuffer") return kVisualHeightRing;
     if (node.kind == "mod.filter") return kVisualHeightFilter;
     if (node.kind == "dsp.dynamics") return kVisualHeightDynamics;
@@ -902,6 +972,8 @@ void drawNodeVisual(UiState &state, const Node &node, Rectangle body, Rectangle 
         drawMeterVisual(state, node, body, zoom);
     } else if (node.kind == "dbg.guard") {
         drawGuardVisual(state, node, body, zoom);
+    } else if (node.kind == "mod.counter") {
+        drawModuloCounterVisual(state, node, body, zoom);
     } else if (node.kind == "mod.ringbuffer") {
         drawRingbufferVisual(state, node, body, zoom);
     } else if (node.kind == "mod.filter") {

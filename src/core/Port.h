@@ -28,16 +28,24 @@ enum class PortType : int {
     Vec3,      // 3D vector
     Vec4,      // 4D vector
     Matrix,    // 4x4 matrix
+    Trigger,   // Scalar alias whose rising edge invokes a block action
 };
 
 const char *portTypeName(PortType type);
 Color portTypeColor(PortType type);
+
+// Trigger is an alias for Scalar at runtime. It has a distinct graph colour and
+// intent, but can be mixed with any Scalar source or destination.
+inline bool isScalarLikePort(PortType type) {
+    return type == PortType::Scalar || type == PortType::Trigger;
+}
 
 // A source port may feed a target port when the types match. Vectors may also
 // widen (Vector2 -> Vector3 -> Vector4) with the missing components filled in
 // with zero, which keeps the matrix and vector blocks composable.
 inline bool portTypeCompatible(PortType from, PortType to) {
     if (from == to) return true;
+    if (isScalarLikePort(from) && isScalarLikePort(to)) return true;
     if (to == PortType::Vec3 && from == PortType::Vec2) return true;
     if (to == PortType::Vec4 && (from == PortType::Vec2 || from == PortType::Vec3)) return true;
     return false;
@@ -83,7 +91,7 @@ struct AnalysisData {
     int hopSize = 512;
     int bandCount = 64;
     int spectrumBins = 256;  // log-spaced bins kept for the GPU texture
-    double duration = 0.0;
+    double duration = 0.0;  // span from originTime, not an absolute end time
     // Time of frames[0]; a live single-window analysis sets this to the start
     // of its window so time-based lookups still land on frame 0.
     double originTime = 0.0;
@@ -97,6 +105,11 @@ struct AnalysisData {
 
     double frameTime(size_t index) const {
         return originTime + static_cast<double>(index) * hopSize / sampleRate;
+    }
+    bool coversTime(double time) const {
+        if (frames.empty()) return false;
+        return time >= originTime &&
+               (duration <= 0.0 || time < originTime + duration);
     }
     size_t frameIndexAt(double time) const;
     const AnalysisFrame *frameAt(double time) const;
@@ -186,7 +199,7 @@ struct Value {
         return out;
     }
     float asScalar(float fallback = 0.0f) const {
-        return type == PortType::Scalar ? scalar : fallback;
+        return isScalarLikePort(type) ? scalar : fallback;
     }
 };
 
@@ -200,8 +213,35 @@ Value convertValue(const Value &source, PortType target);
 struct Keyframe {
     double time = 0.0;
     float value = 0.0f;
-    int easing = 0;  // index into the easing table in widgets
+    // Encoded with curveEasingId(). The legacy ids remain stable: 0 linear,
+    // 1 quadratic-in, 2 quadratic-out, 3 cubic-in/out and 4 step.
+    int easing = 0;
 };
+
+enum class CurveEasingFamily : int {
+    Linear = 0,
+    Quadratic,
+    Cubic,
+    Sine,
+    Exponential,
+    Spring,
+    Step,
+};
+
+enum class CurveEasingMode : int {
+    In = 0,
+    Out,
+    InOut,
+};
+
+// Easing belongs to the segment arriving at this key and is therefore selected
+// on the destination key. Linear and Step have no directional mode.
+int curveEasingId(CurveEasingFamily family, CurveEasingMode mode);
+CurveEasingFamily curveEasingFamily(int easing);
+CurveEasingMode curveEasingMode(int easing);
+const char *curveEasingFamilyName(CurveEasingFamily family);
+const char *curveEasingModeName(CurveEasingMode mode);
+int normalizeCurveEasing(int easing);
 
 enum class ParamKind : int {
     Float = 0,
@@ -268,6 +308,10 @@ struct CurveKeyBounds {
     double hi = 1.0;
 };
 CurveKeyBounds curveKeyBounds(const Param &curve, size_t index);
+// Sorts keys, clamps finite time/value data into the editor's domain and maps
+// unknown easing ids to Linear. Loaded projects pass through this once so every
+// renderer can assume ascending keys without revalidating them per frame.
+void normalizeCurve(Param *curve);
 
 Param makeParam(const std::string &key, const std::string &label, float value, float minValue,
                 float maxValue, float step = 0.0f, const std::string &group = std::string(),

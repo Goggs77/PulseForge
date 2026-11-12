@@ -106,7 +106,7 @@ int detectStreamSubBufferFrames(int sampleRate, int channels, bool refresh = fal
 
 AudioClip::~AudioClip() { destroyStream(); }
 
-bool AudioClip::load(const std::string &path, int sampleRate, std::string *error) {
+bool AudioClip::load(const std::string &path, int sampleRate, std::string *error, int channels) {
     // The new file may use another sample rate, and the old stream is bound to
     // the previous one, so playback is torn down first.
     stopLiveStream();
@@ -121,12 +121,12 @@ bool AudioClip::load(const std::string &path, int sampleRate, std::string *error
     feedFrame_ = 0;
     startFeedFrame_ = 0;
     std::vector<float> samples;
-    int channels = 0;
-    if (!ffmpeg::decodeAudioFloat(path, sampleRate, &channels, &samples, error)) {
+    int decodedChannels = 0;
+    if (!ffmpeg::decodeAudioFloat(path, sampleRate, channels, &decodedChannels, &samples, error)) {
         return false;
     }
     auto buffer = std::make_shared<AudioBuffer>();
-    buffer->channels = std::max(1, channels);
+    buffer->channels = std::max(1, decodedChannels);
     buffer->sampleRate = sampleRate;
     buffer->samples = std::move(samples);
     buffer->frameCount = static_cast<long long>(buffer->samples.size()) /

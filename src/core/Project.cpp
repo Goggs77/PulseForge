@@ -94,6 +94,29 @@ std::string Project::directoryOf(const std::string &path) {
     return path.substr(0, slash);
 }
 
+void applyMediaProbe(MediaRef &media, double duration, int sampleRate, int channels,
+                     const std::string &codec, long long bitRate, long long fileSize) {
+    if (duration > 0.0) media.duration = duration;
+    if (sampleRate > 0) media.sampleRate = sampleRate;
+    if (channels > 0) media.channels = channels;
+    if (!codec.empty()) media.codec = codec;
+    if (bitRate > 0) media.bitRate = bitRate;
+    if (fileSize >= 0) media.fileSize = fileSize;
+}
+
+bool applyImportedMedia(Project &project, const MediaRef &candidate,
+                        const AudioBuffer &decoded) {
+    if (candidate.path.empty() || decoded.frameCount <= 0 || decoded.sampleRate <= 0 ||
+        decoded.channels <= 0) {
+        return false;
+    }
+    MediaRef installed = candidate;
+    applyMediaProbe(installed, decoded.duration(), decoded.sampleRate, decoded.channels,
+                    candidate.codec, candidate.bitRate, candidate.fileSize);
+    project.audio = std::move(installed);
+    return true;
+}
+
 std::string Project::toRelative(const std::string &path, const std::string &directory) {
     if (path.empty() || directory.empty()) return path;
     std::string normalized = path;
@@ -132,6 +155,10 @@ double Project::effectiveDuration(double audioDuration) const {
 double Project::audioTimeAt(double playhead, double clipDuration) const {
     const double wanted = video.trimStart + playhead;
     return clipDuration > 0.0 ? std::min(clipDuration, wanted) : wanted;
+}
+
+double Project::playheadForClipPosition(double clipPosition) const {
+    return std::max(0.0, clipPosition - video.trimStart);
 }
 
 std::vector<std::string> supportedContainers() { return {"mp4", "webm", "mkv", "mov", "avi"}; }
@@ -620,7 +647,7 @@ bool Project::ensureAudioOutput() {
 json::Value Project::toJson(const std::string &projectDir) const {
     json::Value root = json::Value::makeObject();
     root.set("application", "PulseForge");
-    root.set("version", 1);
+    root.set("version", 2);
     root.set("name", name);
 
     json::Value meta = json::Value::makeObject();
@@ -733,6 +760,7 @@ bool Project::fromJson(const json::Value &root, const std::string &projectDir, s
         return false;
     }
     name = root["name"].asString("Untitled");
+    const int projectVersion = root["version"].asInt(1);
 
     const json::Value &meta = root["video"];
     video.width = std::max(16, meta["width"].asInt(1920));
@@ -792,6 +820,7 @@ bool Project::fromJson(const json::Value &root, const std::string &projectDir, s
         // Blocks renamed between versions are migrated here so old projects
         // still load. "dsp.math" became the Math category.
         std::string resolvedKind = kind == "dsp.math" ? "math.arithmetic" : kind;
+        const bool legacyAmountVca = resolvedKind == "mod.amount" && projectVersion < 2;
         LegacyNode migration;
         const bool legacyShaderPass = kind == "shader.pass";
         if (legacyShaderPass) {
@@ -865,8 +894,33 @@ bool Project::fromJson(const json::Value &root, const std::string &projectDir, s
                 }
                 default: param.value = value.asFloat(param.value); break;
             }
+            if (param.kind == ParamKind::Curve) normalizeCurve(&param);
             if (legacyGeometry && !geometryToSpectrum && param.key == "shape") {
                 param.value = static_cast<float>(remapGeometryShape(legacyGeometryShape));
+            }
+        }
+        if (legacyAmountVca) {
+            // Version 1 stored linear gain and used Curve as an Amount exponent.
+            // Migrate the gain to dB and preserve an unshaped wet path; Amount was
+            // allowed above 1, but version 2 treats it as a dry/wet crossfade.
+            if (params.has("gain")) {
+                Param *gain = node->find("gain");
+                if (gain) {
+                    gain->value =
+                        gain->value > 0.0f
+                            ? std::clamp(20.0f * std::log10(gain->value), -96.0f, 36.0f)
+                            : -96.0f;
+                }
+            }
+            if (params.has("amount")) {
+                Param *amount = node->find("amount");
+                if (amount) {
+                    amount->value = std::clamp(amount->value, 0.0f, 1.0f);
+                }
+            }
+            if (params.has("curve")) {
+                Param *curve = node->find("curve");
+                if (curve) curve->value = 0.0f;
             }
         }
         // Spectrum's parameter list follows its preset, not the definition, so

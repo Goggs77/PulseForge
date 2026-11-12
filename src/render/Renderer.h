@@ -43,6 +43,11 @@ public:
     // Previous-frame buffer for feedback effects, keyed by block id.
     ImageBufferPtr persistent(int nodeId, int width, int height);
     void resetPersistent();
+    // Clears state derived from one project/media (analysis textures, scalar
+    // features and beat tracking). Project-scoped caches use resetPersistent().
+    void resetAnalysisState();
+    void resetScreenCapture();
+    void resetProjectState();
 
     void beginTarget(const ImageBufferPtr &target, bool clear, Color clearColor);
     void endTarget();
@@ -54,7 +59,8 @@ public:
     void blit(const ImageBufferPtr &source, float alpha = 1.0f);
     void drawShaderPass(Shader *shader, const EvalContext &ctx, Texture2D prev, Texture2D input2,
                         Texture2D feedback, const float *user, int userCount, Color colorA,
-                        Color colorB, const ShaderVectorUniforms &vectors = ShaderVectorUniforms{});
+                        Color colorB, const ShaderVectorUniforms &vectors = ShaderVectorUniforms{},
+                        const AnalysisData *analysis = nullptr, float beat = 0.0f);
 
     Texture2D whiteTexture() const { return white_; }
     Texture2D blackTexture() const { return black_; }
@@ -96,7 +102,6 @@ public:
     void setDefaultFonts(std::string regular, std::string bold);
     Font textFont(const std::string &path, float size, bool bold);
 
-    void updateAnalysisTextures(const EvalContext &ctx);
     // Uploads one analysis's spectrum row and waveform window to the shader
     // textures. Spectrum blocks call this for their own Analysis input so a
     // processed stream does not show the imported clip's textures.

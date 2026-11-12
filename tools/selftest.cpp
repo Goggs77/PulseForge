@@ -30,6 +30,7 @@
 #include "export/FFmpeg.h"
 #include "raylib.h"
 #include "render/Renderer.h"
+#include "regression_samples.h"
 
 using namespace pf;
 
@@ -299,6 +300,15 @@ int main(int argc, char **argv) {
     std::string error;
     if (!renderer.init(&error)) {
         result = fail("renderer init: " + error);
+    }
+
+    if (result == 0) {
+        std::string regressionError;
+        if (!runRegressionSampleSuite(renderer, audioPath, &regressionError)) {
+            result = fail("regression samples: " + regressionError);
+        } else {
+            std::printf("  samples  : all isolated regression projects passed\n");
+        }
     }
 
     if (result == 0) {
@@ -2599,11 +2609,12 @@ int main(int argc, char **argv) {
                         // clip and a Threshold modulation moves the published
                         // value the inspector follows.
                         Graph dynamicsGraph;
+                        Node *audioSource = dynamicsGraph.addNode("src.audio", -220, 0);
                         Node *dynamics = dynamicsGraph.addNode("dsp.dynamics", 0, 0);
                         Node *thresholdSource = dynamicsGraph.addNode("math.constant", 220, 0);
                         float dryDb = -120.0f;
                         float wetDb = -120.0f;
-                        if (!dynamics || !thresholdSource) {
+                        if (!audioSource || !dynamics || !thresholdSource) {
                             dynOk = false;
                             dynWhat = "the Dynamics block is not registered";
                         } else {
@@ -2615,6 +2626,7 @@ int main(int argc, char **argv) {
                                 dynWhat = "Dynamics ports are wrong";
                             }
                             thresholdSource->setFloat("value", -0.5f);  // -12 dB
+                            dynamicsGraph.connect(audioSource->id, 0, dynamics->id, 0);
                             dynamicsGraph.connect(thresholdSource->id, 0, dynamics->id, 2);
                             auto clipBuffer = std::make_shared<AudioBuffer>();
                             clipBuffer->channels = 1;
@@ -3193,9 +3205,10 @@ int main(int argc, char **argv) {
                         flat->frameCount = 48000;
                         flat->samples.assign(48000, 0.5f);
                         Graph gainGraph;
+                        Node *audioInput = gainGraph.addNode("src.audio", -200, 0);
                         Node *dynamics = gainGraph.addNode("dsp.dynamics", 0, 0);
                         Node *preGain = gainGraph.addNode("math.constant", 200, 0);
-                        bool gainOk = dynamics && preGain;
+                        bool gainOk = audioInput && dynamics && preGain;
                         std::string gainWhat;
                         if (gainOk) {
                             dynamics->setFloat("threshold", 0.0f);
@@ -3203,7 +3216,8 @@ int main(int argc, char **argv) {
                             dynamics->setBool("limiter", false);
                             preGain->setFloat("value", 0.0f);  // 0 dB
                             std::string why;
-                            gainOk = gainGraph.connect(preGain->id, 0, dynamics->id, 1, &why);
+                            gainOk = gainGraph.connect(audioInput->id, 0, dynamics->id, 0, &why) &&
+                                     gainGraph.connect(preGain->id, 0, dynamics->id, 1, &why);
                             if (!gainOk) gainWhat = why;
                         } else {
                             gainWhat = "blocks missing";
@@ -4906,8 +4920,8 @@ int main(int argc, char **argv) {
                             std::vector<float> exportedSamples;
                             std::string decodeError;
                             const bool decoded = ffmpeg::decodeAudioFloat(
-                                dynRequest.outputPath, 48000, &exportedChannels, &exportedSamples,
-                                &decodeError);
+                                dynRequest.outputPath, 48000, 2, &exportedChannels,
+                                &exportedSamples, &decodeError);
                             if (!exported) {
                                 result = fail("dynamics export: " + dynError);
                             } else if (!decoded || exportedSamples.empty()) {
@@ -4962,7 +4976,7 @@ int main(int argc, char **argv) {
                                 std::vector<float> drySamples;
                                 std::string dryDecodeError;
                                 const bool dryDecoded = ffmpeg::decodeAudioFloat(
-                                    dryRequest.outputPath, 48000, &dryChannels, &drySamples,
+                                    dryRequest.outputPath, 48000, 2, &dryChannels, &drySamples,
                                     &dryDecodeError);
                                 if (!dryExported) {
                                     result = fail("exclusive routing: " + dryError);
@@ -5018,7 +5032,7 @@ int main(int argc, char **argv) {
                                     std::vector<float> dacSamples;
                                     std::string dacDecodeError;
                                     const bool dacDecoded = ffmpeg::decodeAudioFloat(
-                                        dacRequest.outputPath, 48000, &dacChannels, &dacSamples,
+                                        dacRequest.outputPath, 48000, 2, &dacChannels, &dacSamples,
                                         &dacDecodeError);
                                     if (!dacExported) {
                                         result = fail("DAC export: " + dacError);
