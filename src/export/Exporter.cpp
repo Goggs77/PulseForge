@@ -400,6 +400,23 @@ AudioRoute Exporter::audioRoute(const Project &project) {
     return AudioRoute::Processed;
 }
 
+std::string Exporter::audioRouteIdentity(const Project &project) {
+    const AudioRoute route = audioRoute(project);
+    const int routeValue = static_cast<int>(route);
+    const int sink = project.graph.audioSinkNodeId();
+    if (sink == 0) return std::to_string(routeValue) + "|none";
+    const Link *link = project.graph.findInputLink(sink, 0);
+    if (!link) return std::to_string(routeValue) + "|open";
+    const Node *source = project.graph.find(link->fromNode);
+    if (!source || !source->enabled) return std::to_string(routeValue) + "|open";
+    char text[320];
+    const size_t channels = static_cast<size_t>(audioOutputChannels(project));
+    std::snprintf(text, sizeof(text), "%d|%d:%s|%zu|%s|%.4f|%.4f", routeValue,
+                  source->id, source->kind.c_str(), channels, project.audio.path.c_str(),
+                  project.video.trimStart, project.effectiveDuration(project.audio.duration));
+    return text;
+}
+
 int Exporter::audioOutputChannels(const Project &project) {
     int sourceId = audioOutputSource(project.graph);
     std::vector<int> visited;

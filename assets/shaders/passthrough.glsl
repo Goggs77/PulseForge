@@ -1,5 +1,7 @@
 // Passthrough - the smallest useful PulseForge shader, and the starting point
 // for your own effects.
+// @pf-ports v1
+// @pf-port {"name":"Image","type":"image","binding":"uPrev"}
 //
 // A file that does not start with #version gets the PulseForge preamble
 // prepended, so all of this is already declared:

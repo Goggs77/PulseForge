@@ -80,6 +80,15 @@ bool smallButton(Rectangle r, const char *label, bool active = false);
 bool slider(Rectangle r, const char *label, float *value, float lo, float hi, float step = 0.0f,
             const char *format = "%.2f", int stableId = 0, bool logarithmic = false,
             float snapPercent = 0.0f);
+// Compact rotary value editor. The title sits above the dial and the exact value
+// is edited in the text box below it. Dragging vertically changes the value;
+// double-clicking the dial restores defaultValue. An optional unit is appended
+// to the resting value but omitted from the numeric edit buffer.
+bool knob(Rectangle r, const char *label, float *value, float lo, float hi,
+          float defaultValue, float step = 0.0f, const char *format = "%.2f",
+          int stableId = 0, bool logarithmic = false, float snapPercent = 0.0f,
+          const char *unit = nullptr);
+bool knobDragging(int stableId);
 // True while that slider is being dragged. The inspector uses it to show the
 // base value (instead of the modulation-following readout) during a drag.
 bool sliderDragging(int stableId);
@@ -88,7 +97,7 @@ bool intSlider(Rectangle r, const char *label, int *value, int lo, int hi, int s
 // as the video resolution, where a slider is the wrong control.
 bool intField(Rectangle r, int *value, int lo, int hi, int stableId = 0);
 bool floatField(Rectangle r, float *value, float lo, float hi, const char *format = "%.4g",
-                int stableId = 0);
+                int stableId = 0, const char *unit = nullptr);
 bool checkbox(Rectangle r, const char *label, bool *value);
 bool dropdown(Rectangle r, int *value, const std::vector<std::string> &options,
               int stableId = 0);

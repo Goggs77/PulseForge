@@ -950,18 +950,19 @@ int main(int argc, char **argv) {
                         what = "apply shader ports: " + shaderError;
                     }
                     if (ok) {
-                        std::vector<std::string> names;
+                        std::vector<std::string> bindings;
                         for (const PortDesc &port : shaderNode->inputPorts()) {
-                            names.push_back(port.name);
+                            bindings.push_back(port.identity());
                         }
-                        auto has = [&](const char *name) {
-                            return std::find(names.begin(), names.end(), name) != names.end();
+                        auto has = [&](const char *binding) {
+                            return std::find(bindings.begin(), bindings.end(), binding) !=
+                                   bindings.end();
                         };
-                        // spiral_tunnel.glsl uses uUser[0], uUser[1] and both colours.
-                        if (!has("uPrev") || !has("uUser[0]") || !has("uUser[1]") ||
+                        // spiral_tunnel.glsl declares its analysis, scalar and colour ports.
+                        if (!has("analysis") || !has("uUser[0]") || !has("uUser[1]") ||
                             !has("uColorA") || !has("uColorB")) {
                             ok = false;
-                            what = "the ports do not follow the uniforms of the shader";
+                            what = "the ports do not follow the shader metadata";
                         }
                     }
                     // The template shaders in assets/shaders are documented
@@ -976,6 +977,13 @@ int main(int argc, char **argv) {
                             {"assets/shaders/passthrough.glsl", "uPrev"},
                             {"assets/shaders/scale.glsl", "uUser[0]"},
                             {"assets/shaders/rotation.glsl", "uUser[0]"},
+                            {"assets/shaders/caustics.glsl", "analysis"},
+                            {"assets/shaders/lissajous.glsl", "uUser[0]"},
+                            {"assets/shaders/spectrum_terrain.glsl", "analysis"},
+                            {"assets/shaders/spiral_tunnel.glsl", "analysis"},
+                            {"assets/shaders/bitcrush.glsl", "uUser[0]"},
+                            {"assets/shaders/modulo_counter.glsl", "uColorC"},
+                            {"assets/shaders/minimal_selfcontained.glsl", nullptr},
                         };
                         for (const ShaderTemplate &entry : templates) {
                             Graph graph;
@@ -987,19 +995,31 @@ int main(int argc, char **argv) {
                             }
                             node->setText("shader", entry.file);
                             std::string error;
+                            if (!renderer.shaders().get(entry.file, &error)) {
+                                ok = false;
+                                what = std::string("template ") + entry.file + ": " + error;
+                                break;
+                            }
                             if (!Registry::applyShaderPorts(*node, renderer.shaders(), &error)) {
                                 ok = false;
                                 what = std::string("template ") + entry.file + ": " + error;
                                 break;
                             }
-                            bool hasPort = false;
+                            bool hasPort = entry.port == nullptr;
                             for (const PortDesc &port : node->inputPorts()) {
-                                if (port.name == entry.port) hasPort = true;
+                                if (entry.port && port.identity() == entry.port) hasPort = true;
                             }
                             if (!hasPort) {
                                 ok = false;
                                 what = std::string("template ") + entry.file +
-                                       " does not expose " + entry.port;
+                                       (entry.port ? " does not expose " + std::string(entry.port)
+                                                   : " should expose no ports");
+                                break;
+                            }
+                            if (entry.port == nullptr && !node->inputPorts().empty()) {
+                                ok = false;
+                                what = std::string("template ") + entry.file +
+                                       " should expose no ports";
                                 break;
                             }
                         }
@@ -1047,8 +1067,8 @@ int main(int argc, char **argv) {
                 }
 
                 if (ok) {
-                    std::printf("  shader   : derived ports (uPrev/uUser/uColour), "
-                                "passthrough/scale/rotation templates and shader.pass "
+                    std::printf("  shader   : metadata ports (names/types/ranges), "
+                                "all bundled shader files and shader.pass "
                                 "migration ok\n");
                 } else {
                     result = fail("shader block: " + what);
@@ -1712,14 +1732,20 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                // Blend: mode 0 cross fades A towards B by Opacity, and a
-                // Scalar patched into the Opacity port takes over from the
-                // Inspector value (the slider follows what the block used).
+                // Blend: every mode is checked against its component-wise
+                // formula at 50% opacity. Overlay additionally exercises both
+                // branches because A has components below and above 0.5.
                 if (result == 0) {
                     const std::string whitePath = "selftest_blend_a.bmp";
                     const std::string blackPath = "selftest_blend_b.bmp";
-                    bool ok = writeSolidBmp(whitePath, 24, 24, 255, 255, 255) &&
-                              writeSolidBmp(blackPath, 24, 24, 0, 0, 0);
+                    constexpr unsigned char aR = 64;
+                    constexpr unsigned char aG = 128;
+                    constexpr unsigned char aB = 192;
+                    constexpr unsigned char bR = 192;
+                    constexpr unsigned char bG = 64;
+                    constexpr unsigned char bB = 32;
+                    bool ok = writeSolidBmp(whitePath, 24, 24, aR, aG, aB) &&
+                              writeSolidBmp(blackPath, 24, 24, bR, bG, bB);
                     std::string what;
                     Graph blendGraph;
                     int blendId = 0;
@@ -1739,13 +1765,20 @@ int main(int argc, char **argv) {
                             black->setText("file", blackPath);
                             white->setInt("mode", 0);   // Raw: the file's own pixels
                             black->setInt("mode", 0);
-                            blend->setInt("mode", 0);   // Cross fade: A -> B
-                            blend->setFloat("opacity", 0.0f);
+                            if (blend->pint("mode", -1) != 5) {
+                                ok = false;
+                                what = "Overlay is not the default Blend mode";
+                            }
+                            blend->setFloat("opacity", 0.5f);
                             std::string why;
-                            ok = blendGraph.connect(whiteId, 0, blendId, 0, &why) &&
-                                 blendGraph.connect(blackId, 0, blendId, 1, &why) &&
-                                 blendGraph.connect(blendId, 0, outputId, 0, &why);
-                            if (!ok) what = why;
+                            if (ok) {
+                                const bool connected =
+                                    blendGraph.connect(whiteId, 0, blendId, 0, &why) &&
+                                    blendGraph.connect(blackId, 0, blendId, 1, &why) &&
+                                    blendGraph.connect(blendId, 0, outputId, 0, &why);
+                                if (!connected) what = why;
+                                ok = connected;
+                            }
                         }
                     }
                     const auto blendCentre = [&](double *published) {
@@ -1786,19 +1819,64 @@ int main(int argc, char **argv) {
                         return value;
                     };
                     if (ok) {
-                        // Opacity 0: A (white) fills the frame.
-                        const Vector3 atZero = blendCentre(nullptr);
-                        if (atZero.x < 0.0f) {
-                            ok = false;
-                            what = "the blend frame did not render";
-                        } else if (atZero.x < 180.0f) {
-                            ok = false;
-                            what = "cross fade at opacity 0 is not A";
+                        const char *modeNames[] = {"Cross fade", "Add",        "Screen",
+                                                   "Multiply",  "Difference", "Overlay",
+                                                   "Min",       "Max"};
+                        const float a[] = {aR / 255.0f, aG / 255.0f, aB / 255.0f};
+                        const float b[] = {bR / 255.0f, bG / 255.0f, bB / 255.0f};
+                        for (int mode = 0; mode < 8 && ok; ++mode) {
+                            Node *blend = blendGraph.find(blendId);
+                            if (!blend) {
+                                ok = false;
+                                what = "the Blend block disappeared";
+                                break;
+                            }
+                            blend->setInt("mode", mode);
+                            const Vector3 actual = blendCentre(nullptr);
+                            if (actual.x < 0.0f) {
+                                ok = false;
+                                what = "the blend frame did not render";
+                                break;
+                            }
+                            float expected[3] = {};
+                            for (int channel = 0; channel < 3; ++channel) {
+                                const float av = a[channel];
+                                const float bv = b[channel];
+                                float blended = 0.0f;
+                                if (mode == 0) blended = av + (bv - av) * 0.5f;
+                                else if (mode == 1) blended = av + bv * 0.5f;
+                                else if (mode == 2) blended = 1.0f - (1.0f - av) * (1.0f - bv * 0.5f);
+                                else if (mode == 3) blended = av * (0.5f + bv * 0.5f);
+                                else if (mode == 4) blended = std::fabs(av - bv * 0.5f);
+                                else if (mode == 5) {
+                                    const float overlay =
+                                        av < 0.5f ? 2.0f * av * bv
+                                                  : 1.0f - 2.0f * (1.0f - av) * (1.0f - bv);
+                                    blended = av + (overlay - av) * 0.5f;
+                                } else if (mode == 6) {
+                                    blended = av + (std::min(av, bv) - av) * 0.5f;
+                                } else {
+                                    blended = av + (std::max(av, bv) - av) * 0.5f;
+                                }
+                                expected[channel] = std::clamp(blended, 0.0f, 1.0f) * 255.0f;
+                            }
+                            const float actualChannels[] = {actual.x, actual.y, actual.z};
+                            std::printf("    blend    : %-10s %.1f %.1f %.1f / %.1f %.1f %.1f\n",
+                                        modeNames[mode], actualChannels[0], actualChannels[1],
+                                        actualChannels[2], expected[0], expected[1], expected[2]);
+                            for (int channel = 0; channel < 3; ++channel) {
+                                if (std::fabs(actualChannels[channel] - expected[channel]) > 6.0f) {
+                                    ok = false;
+                                    what = std::string(modeNames[mode]) +
+                                           " produced the wrong blend";
+                                    break;
+                                }
+                            }
                         }
                     }
                     if (ok) {
-                        // A Scalar on the Opacity port drives it to 1: B (black)
-                        // lands, even though the Inspector still says 0.
+                        // A Scalar on the Opacity port drives Opacity to 1: B
+                        // lands even though the Inspector still says 0.5.
                         const int sourceId = blendGraph.addNode("math.constant", 400.0f, 140.0f)->id;
                         Node *source = blendGraph.find(sourceId);
                         Node *blend = blendGraph.find(blendId);
@@ -1807,6 +1885,7 @@ int main(int argc, char **argv) {
                             ok = false;
                             what = "the Blend block is not registered";
                         } else {
+                            blend->setInt("mode", 0);
                             source->setFloat("value", 1.0f);
                             ok = blendGraph.connect(sourceId, 0, blendId, 2, &why);
                             if (!ok) what = "could not wire the opacity port: " + why;
@@ -1818,7 +1897,9 @@ int main(int argc, char **argv) {
                         if (atOne.x < 0.0f) {
                             ok = false;
                             what = "the blend frame did not render";
-                        } else if (atOne.x > 60.0f) {
+                        } else if (std::fabs(atOne.x - bR) > 6.0f ||
+                                   std::fabs(atOne.y - bG) > 6.0f ||
+                                   std::fabs(atOne.z - bB) > 6.0f) {
                             ok = false;
                             what = "a connected Opacity port did not override the slider";
                         } else if (std::fabs(published - 1.0) > 0.01) {
@@ -1831,8 +1912,8 @@ int main(int argc, char **argv) {
                     if (!ok) {
                         result = fail("Blend block: " + what);
                     } else {
-                        std::printf("  render   : Blend cross fades and its Opacity port takes "
-                                    "over the slider\n");
+                        std::printf("  render   : all Blend modes, Overlay default and Opacity "
+                                    "port override ok\n");
                     }
                 }
 

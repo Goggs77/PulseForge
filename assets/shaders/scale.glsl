@@ -1,4 +1,7 @@
 // Scale template - zooms the incoming Image about its centre.
+// @pf-ports v1
+// @pf-port {"name":"Image","type":"image","binding":"uPrev"}
+// @pf-port {"name":"Zoom","type":"scalar","binding":"uUser[0]","min":0.05,"max":8,"default":1,"step":0.01}
 //
 // uUser[0] is the zoom amount (1 = unchanged, >1 zooms in, <1 zooms out) and
 // is also a Scalar input on the Shader block, so an LFO or Automation can

@@ -232,7 +232,7 @@ int main(int argc, char **argv) {
         graph.connect(audioNode->id, 0, analyzer->id, 0);
         // spiral_tunnel glsl reads uUser[0]; the port list was derived from it.
         for (size_t i = 0; i < pass->inputPorts().size(); ++i) {
-            if (pass->inputPorts()[i].name == "uUser[0]") {
+            if (pass->inputPorts()[i].identity() == "uUser[0]") {
                 graph.connect(analyzer->id, 0, pass->id, static_cast<int>(i));
                 break;
             }

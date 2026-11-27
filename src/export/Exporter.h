@@ -66,6 +66,10 @@ public:
 
     // Classifies the Audio Output wiring without rendering anything.
     static AudioRoute audioRoute(const Project &project);
+    // Compact monitor invalidation key. Includes the Source/Processed/Silent
+    // classification, so an ADC/DAC rewire cannot leave playback on the old
+    // direct-or-processed path while keeping the same terminal block.
+    static std::string audioRouteIdentity(const Project &project);
     // Channel count implied by the Audio Output source chain (DAC ports,
     // Dynamics input, or imported media). Used to configure the live monitor
     // before the first processed buffer exists.

@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "core/GraphPlacement.h"
 #include "core/Registry.h"
 #include "core/Profile.h"
 #include "core/Snapping.h"
@@ -1088,20 +1089,21 @@ void deleteSelectedNode(UiState &state) {
 }
 
 void addNodeFromKind(UiState &state, const std::string &kind) {
-    const ui::Theme &t = ui::theme();
-    (void)t;
-    // Place the new block near the centre of the current view with a small
-    // offset so consecutive additions do not overlap exactly.
     const int count = state.project.graph.nodeCount();
-    //Keep new nodes in view.
-    const float x = - state.project.view.panX + 250.0f + static_cast<float>(count % 31) * 4.0f;
-    const float y = -state.project.view.panY + 160.0f +
-                    static_cast<float>(count % 11) * ui::sWorld(24.0f);
-    Node *node = state.project.graph.addNode(kind, x, y);
+    Node *node = state.project.graph.addNode(kind, 0.0f, 0.0f);
     if (!node) {
         setStatus(state, "Unknown block kind: " + kind, true);
         return;
     }
+    const Rectangle viewport{state.canvasRect.x + 1.0f, state.canvasRect.y + 26.0f,
+                             state.canvasRect.width - 2.0f, state.canvasRect.height - 27.0f};
+    const Rectangle box = nodeBounds(state.project.graph, *node);
+    const ViewState &view = state.project.view;
+    const Vector2 spawn =
+        graphNodeSpawnPosition(viewport, view.panX, view.panY, view.zoom, box.width, box.height,
+                               count, ui::s(10.0f));
+    node->x = spawn.x;
+    node->y = spawn.y;
     selectNode(state, node->id);
     state.project.dirty = true;
     setStatus(state, "Added " + node->displayTitle());

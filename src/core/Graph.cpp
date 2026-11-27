@@ -168,7 +168,7 @@ const Link *Graph::findInputLink(int toNode, int toPort) const {
     return nullptr;
 }
 
-void Graph::remapInputLinks(int toNode, const std::vector<std::string> &previousPortNames) {
+void Graph::remapInputLinks(int toNode, const std::vector<PortDesc> &previousPorts) {
     Node *node = find(toNode);
     if (!node) return;
     const std::vector<PortDesc> &currentPorts = node->inputPorts();
@@ -176,13 +176,13 @@ void Graph::remapInputLinks(int toNode, const std::vector<std::string> &previous
                                [&](Link &link) {
                                    if (link.toNode != toNode) return false;
                                    if (link.toPort < 0 ||
-                                       link.toPort >= static_cast<int>(previousPortNames.size())) {
+                                       link.toPort >= static_cast<int>(previousPorts.size())) {
                                        return true;
                                    }
-                                   const std::string &name =
-                                       previousPortNames[static_cast<size_t>(link.toPort)];
+                                   const std::string &identity =
+                                       previousPorts[static_cast<size_t>(link.toPort)].identity();
                                    for (size_t port = 0; port < currentPorts.size(); ++port) {
-                                       if (currentPorts[port].name != name) continue;
+                                       if (currentPorts[port].identity() != identity) continue;
                                        link.toPort = static_cast<int>(port);
                                        return false;
                                    }
@@ -921,6 +921,73 @@ bool evaluateAudioRegion(Graph &graph, const AudioRateRegionPlan &plan, EvalCont
     // plumbing. The sample loop only moves values afterwards.
     std::vector<RegionStep> steps;
     compileRegion(graph, plan, &steps);
+    // DAC windows are reusable across frames, so their key includes the
+    // processing topology and parameters as well as the ADC source. Otherwise
+    // rewiring or editing a block between ADC and DAC can reuse a window
+    // rendered from the previous graph.
+    for (const RegionStep &step : steps) {
+        mix(step.node->kind);
+        mix(std::to_string(step.node->id));
+        mix("|");
+        for (const Param &param : step.node->params) {
+            mix(param.key);
+            char value[96];
+            std::snprintf(value, sizeof(value), "=%.9g|%d|%d,%d,%d,%d|%s|%s",
+                          static_cast<double>(param.value), param.boolean ? 1 : 0,
+                          param.color.r, param.color.g, param.color.b, param.color.a,
+                          param.text.c_str(), param.hint.c_str());
+            mix(value);
+            for (const float entry : param.values) {
+                std::snprintf(value, sizeof(value), "%.9g,", static_cast<double>(entry));
+                mix(value);
+            }
+            for (const Keyframe &key : param.keys) {
+                std::snprintf(value, sizeof(value), "%.17g,%.9g,%d,", key.time,
+                              static_cast<double>(key.value), key.easing);
+                mix(value);
+            }
+        }
+        for (const PortDesc &port : step.node->inputPorts()) {
+            mix(port.name);
+            mix(std::to_string(static_cast<int>(port.type)));
+        }
+        for (const PortDesc &port : step.node->outputPorts()) {
+            mix(port.name);
+            mix(std::to_string(static_cast<int>(port.type)));
+        }
+        for (const RegionSource &source : step.sources) {
+            if (!source.node) {
+                mix("_");
+                continue;
+            }
+            mix(std::to_string(source.node->id));
+            mix(":");
+            mix(std::to_string(source.port));
+            mix("|");
+        }
+        if (step.kind == RegionStep::Kind::Adc) {
+            if (step.adcInput.source) {
+                mix(std::to_string(step.adcInput.source->id));
+                mix(":");
+                mix(std::to_string(step.adcInput.port));
+            } else {
+                mix("_");
+            }
+        } else if (step.kind == RegionStep::Kind::Dac) {
+            for (const ChannelInput &input : step.dacInputs) {
+                if (input.source) {
+                    mix(std::to_string(input.source->id));
+                    mix(":");
+                    mix(std::to_string(input.port));
+                } else {
+                    mix("_");
+                }
+                mix("|");
+            }
+        }
+        mix(std::to_string(static_cast<int>(step.kind)));
+        mix("||");
+    }
 
     std::vector<int> dacs;
     // Audio-rate branches without a DAC still have to advance every sample;

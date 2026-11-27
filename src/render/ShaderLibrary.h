@@ -12,9 +12,15 @@ namespace pf {
 
 // One PulseForge input a shader asks for, discovered by scanning its source.
 struct ShaderInput {
-    std::string name;     // port label, e.g. "uUser[3]" or "uColorA"
-    std::string uniform;  // uniform the value is written to
+    std::string name;     // user-facing port label
+    std::string uniform;  // stable binding identity, e.g. "uUser[3]" or "analysis"
     PortType type = PortType::Scalar;
+    bool hasRange = false;
+    float minValue = 0.0f;
+    float maxValue = 1.0f;
+    float defaultValue = 0.0f;
+    float step = 0.0f;
+    std::string colorDefault;  // optional "#RRGGBB" / "#RRGGBBAA"
 };
 
 // Shaders are looked up either as a file path (absolute, project-relative or
@@ -38,12 +44,12 @@ public:
 
     const std::string &lastError() const { return lastError_; }
 
-    // Reads a shader's source (file or built-in body) so the ports it needs can
-    // be derived from what it actually uses instead of a fixed stub list.
+    // Reads a shader's source (file or built-in body). @pf-port metadata is
+    // preferred; scanInputs remains the compatibility fallback.
     bool readSource(const std::string &reference, std::string *source,
                     std::string *error = nullptr) const;
     bool describeInputs(const std::string &reference, std::vector<ShaderInput> *inputs,
-                        std::string *error = nullptr) const;
+                        std::string *error = nullptr, bool *usesFeedback = nullptr) const;
 
     static const char *vertexSource();
     static std::string preamble();
@@ -51,7 +57,7 @@ public:
     // Visual effects only: the composite helpers (blend, postfx) are used
     // internally by their own blocks and are not offered as presets.
     static std::vector<std::string> effectNames();
-    // Scans GLSL body text for the PulseForge uniforms it references.
+    // Legacy fallback: scans executable GLSL body text for PulseForge uniforms.
     static std::vector<ShaderInput> scanInputs(const std::string &source);
     static bool isBuiltinReference(const std::string &reference);
     static std::string builtinNameFromReference(const std::string &reference);

@@ -149,12 +149,21 @@ void drawTimeline(UiState &state, Rectangle bounds) {
         const float centerY = wave.y + wave.height * 0.5f;
         const float half = wave.height * 0.46f;
         const int columns = std::max(1, static_cast<int>(wave.width));
+        const double clipDuration = state.clip.duration();
         for (int i = 0; i < columns; ++i) {
-            const int bucket = std::min(buckets - 1,
-                                        static_cast<int>(static_cast<float>(i) / columns * buckets));
+            const double timelineTime =
+                (static_cast<double>(i) + 0.5) / static_cast<double>(columns) * duration;
+            const int bucket =
+                project.audioOverviewBucketAt(timelineTime, clipDuration, buckets);
+            const float x = wave.x + static_cast<float>(i);
+            if (bucket < 0) {
+                DrawLine(static_cast<int>(x), static_cast<int>(centerY - 1.0f),
+                         static_cast<int>(x), static_cast<int>(centerY + 1.0f),
+                         palette::withAlpha(t.textDim, 0.22f));
+                continue;
+            }
             const float lo = state.clip.overviewMin(bucket);
             const float hi = state.clip.overviewMax(bucket);
-            const float x = wave.x + static_cast<float>(i);
             if (hi - lo < 0.002f) {
                 DrawLine(static_cast<int>(x), static_cast<int>(centerY - 1.0f),
                          static_cast<int>(x), static_cast<int>(centerY + 1.0f),

@@ -94,6 +94,10 @@ public:
     // preview playback uses this instead of integrating wall time, so decoder
     // hitches do not accumulate as A/V drift.
     double playheadForClipPosition(double clipPosition) const;
+    // Maps a timeline position to an AudioClip overview bucket. Returns -1
+    // after the source ends so a manually longer timeline draws silence instead
+    // of smearing the final bucket across the remainder.
+    int audioOverviewBucketAt(double timelineTime, double clipDuration, int buckets) const;
 
     bool save(const std::string &path, std::string *error);
     // `shaders` is optional; it lets a retired "shader.pass" node be migrated to

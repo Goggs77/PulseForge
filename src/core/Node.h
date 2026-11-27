@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/Port.h"
@@ -57,6 +58,22 @@ struct PortDesc {
     std::string name;
     PortType type = PortType::None;
     std::string hint;
+    // Stable binding identity for ports whose visible name can be customised
+    // (the Shader block). Empty means the name is the identity.
+    std::string key;
+
+    PortDesc() = default;
+    PortDesc(std::string portName, PortType portType,
+             std::string portHint = std::string())
+        : name(std::move(portName)), type(portType), hint(std::move(portHint)) {}
+    PortDesc(std::string portName, PortType portType, std::string portHint,
+             std::string portKey)
+        : name(std::move(portName)),
+          type(portType),
+          hint(std::move(portHint)),
+          key(std::move(portKey)) {}
+
+    const std::string &identity() const { return key.empty() ? name : key; }
 };
 
 class Node;
@@ -90,17 +107,17 @@ public:
 
     const NodeDef *def = nullptr;
     std::vector<Param> params;
-    // Blocks whose ports follow their configuration (a Shader block exposes the
-    // uniforms its .glsl file uses) resolve them here; when empty, the ports of
-    // the definition apply.
+    // Blocks whose ports follow their configuration resolve them here. The
+    // explicit flag distinguishes "no exposed ports" from "not configured".
     std::vector<PortDesc> dynamicInputs;
+    bool dynamicInputsSet = false;
     // Blocks whose outputs follow their configuration (ADC channel count)
     // resolve them here; when empty, the ports of the definition apply.
     std::vector<PortDesc> dynamicOutputs;
 
     const std::vector<PortDesc> &inputPorts() const {
         static const std::vector<PortDesc> none;
-        if (!dynamicInputs.empty()) return dynamicInputs;
+        if (dynamicInputsSet) return dynamicInputs;
         return def ? def->inputs : none;
     }
     const std::vector<PortDesc> &outputPorts() const {
@@ -108,8 +125,14 @@ public:
         if (!dynamicOutputs.empty()) return dynamicOutputs;
         return def ? def->outputs : none;
     }
-    void setInputPorts(std::vector<PortDesc> ports) { dynamicInputs = std::move(ports); }
-    void clearInputPorts() { dynamicInputs.clear(); }
+    void setInputPorts(std::vector<PortDesc> ports) {
+        dynamicInputs = std::move(ports);
+        dynamicInputsSet = true;
+    }
+    void clearInputPorts() {
+        dynamicInputs.clear();
+        dynamicInputsSet = false;
+    }
     void setOutputPorts(std::vector<PortDesc> ports) { dynamicOutputs = std::move(ports); }
     void clearOutputPorts() { dynamicOutputs.clear(); }
 

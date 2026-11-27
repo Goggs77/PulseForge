@@ -120,6 +120,10 @@ void Renderer::shutdown() {
     persistent_.clear();
     if (output_ && output_->valid()) UnloadRenderTexture(output_->texture);
     output_.reset();
+    if (morphCoverage_ && morphCoverage_->valid()) {
+        UnloadRenderTexture(morphCoverage_->texture);
+    }
+    morphCoverage_.reset();
     current_.reset();
     releasePictures();
     if (screenCapture_ && screenCapture_->valid()) {
@@ -196,6 +200,54 @@ ImageBufferPtr Renderer::acquire(int width, int height) {
     stats_.pooledTargets = static_cast<int>(pool_.size());
     stats_.peakTargets = peakTargets_;
     return created;
+}
+
+ImageBufferPtr Renderer::morphMaskCoverageTarget(int width, int height) {
+    width = std::max(1, width);
+    height = std::max(1, height);
+    if (morphCoverage_ && morphCoverage_->width == width && morphCoverage_->height == height) {
+        return morphCoverage_;
+    }
+    if (morphCoverage_ && morphCoverage_->valid()) {
+        UnloadRenderTexture(morphCoverage_->texture);
+    }
+    morphCoverage_ = std::make_shared<ImageBuffer>();
+    morphCoverage_->texture = LoadRenderTexture(width, height);
+    morphCoverage_->width = width;
+    morphCoverage_->height = height;
+    if (!morphCoverage_->valid()) {
+        morphCoverage_.reset();
+        return nullptr;
+    }
+    SetTextureFilter(morphCoverage_->texture.texture, TEXTURE_FILTER_BILINEAR);
+
+    GLint previousFramebuffer = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
+    GLuint stencilDepth = 0;
+    glGenRenderbuffers(1, &stencilDepth);
+    glBindRenderbuffer(GL_RENDERBUFFER, stencilDepth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    glBindFramebuffer(GL_FRAMEBUFFER, morphCoverage_->texture.id);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                              stencilDepth);
+    const bool complete =
+        glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    if (morphCoverage_->texture.depth.id &&
+        morphCoverage_->texture.depth.id != stencilDepth) {
+        GLuint oldDepth = morphCoverage_->texture.depth.id;
+        glDeleteRenderbuffers(1, &oldDepth);
+    }
+    morphCoverage_->texture.depth.id = stencilDepth;
+    morphCoverage_->texture.depth.width = width;
+    morphCoverage_->texture.depth.height = height;
+    if (!complete) {
+        UnloadRenderTexture(morphCoverage_->texture);
+        morphCoverage_.reset();
+        return nullptr;
+    }
+    return morphCoverage_;
 }
 
 void Renderer::recycleAll() {
@@ -488,6 +540,7 @@ const Renderer::UniformLocs &Renderer::locations(Shader *shader) {
     loc.user = GetShaderLocation(*shader, "uUser");
     loc.colorA = GetShaderLocation(*shader, "uColorA");
     loc.colorB = GetShaderLocation(*shader, "uColorB");
+    loc.colorC = GetShaderLocation(*shader, "uColorC");
     loc.vec2 = GetShaderLocation(*shader, "uVector2");
     loc.vec3 = GetShaderLocation(*shader, "uVector3");
     loc.vec4 = GetShaderLocation(*shader, "uVector4");
@@ -503,7 +556,7 @@ const Renderer::UniformLocs &Renderer::locations(Shader *shader) {
 void Renderer::drawShaderPass(Shader *shader, const EvalContext &ctx, Texture2D prev,
                               Texture2D input2, Texture2D feedback, const float *user, int userCount,
                               Color colorA, Color colorB, const ShaderVectorUniforms &vectors,
-                              const AnalysisData *analysis, float beat) {
+                              const AnalysisData *analysis, float beat, Color colorC) {
     if (!shader || !current_) return;
     const UniformLocs &loc = locations(shader);
 
@@ -557,6 +610,7 @@ void Renderer::drawShaderPass(Shader *shader, const EvalContext &ctx, Texture2D 
     setFloat(loc.beat, beat);
     setVec4(loc.colorA, colorA);
     setVec4(loc.colorB, colorB);
+    setVec4(loc.colorC, colorC);
     if (vectors.useVec2) setVec2(loc.vec2, vectors.vec2.x, vectors.vec2.y);
     if (vectors.useVec3) setVec3(loc.vec3, vectors.vec3);
     if (vectors.useVec4) setVec4f(loc.vec4, vectors.vec4);
@@ -568,7 +622,6 @@ void Renderer::drawShaderPass(Shader *shader, const EvalContext &ctx, Texture2D 
     setSampler(loc.feedback, feedback.id ? feedback.id : black_.id);
     setSampler(loc.spectrum, spectrum_.id);
     setSampler(loc.waveform, waveform_.id);
-
     DrawTexturePro(white_, Rectangle{0, 0, 1, 1},
                    Rectangle{0, 0, static_cast<float>(currentWidth_),
                              static_cast<float>(currentHeight_)},
@@ -576,6 +629,64 @@ void Renderer::drawShaderPass(Shader *shader, const EvalContext &ctx, Texture2D 
     rlDrawRenderBatchActive();
     EndShaderMode();
     ++stats_.shaderPasses;
+}
+
+void Renderer::drawMorphMaskCoverage(const std::vector<Vector2> &boundary) {
+    if (!current_ || boundary.size() < 3) return;
+    std::vector<Vector2> pixels;
+    pixels.reserve(boundary.size() + 1);
+    pixels.push_back(Vector2{-1.0f, -1.0f});
+    for (const Vector2 point : boundary) {
+        pixels.push_back(Vector2{point.x * static_cast<float>(currentWidth_),
+                                 point.y * static_cast<float>(currentHeight_)});
+    }
+    pixels.push_back(pixels[1]);
+    const bool blendEnabled = glIsEnabled(GL_BLEND);
+    const bool stencilEnabled = glIsEnabled(GL_STENCIL_TEST);
+    GLboolean colorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+    GLint stencilMask = 0;
+    glGetIntegerv(GL_STENCIL_WRITEMASK, &stencilMask);
+    glDisable(GL_BLEND);
+    glEnable(GL_STENCIL_TEST);
+    glStencilMask(0xFF);
+    glClearStencil(0);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glStencilFunc(GL_ALWAYS, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
+    rlDisableBackfaceCulling();
+    DrawTriangleFan(pixels.data(), static_cast<int>(pixels.size()), WHITE);
+    rlDrawRenderBatchActive();
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glStencilFunc(GL_NOTEQUAL, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    DrawRectangle(0, 0, currentWidth_, currentHeight_, WHITE);
+    rlDrawRenderBatchActive();
+    glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+    glStencilMask(static_cast<GLuint>(stencilMask));
+    if (!stencilEnabled) glDisable(GL_STENCIL_TEST);
+    if (blendEnabled) glEnable(GL_BLEND);
+}
+
+void Renderer::drawMorphMaskBoundary(const std::vector<Vector2> &boundary,
+                                     Color boundaryColour, float boundaryThickness,
+                                     bool boundaryEnabled) {
+    if (!current_ || boundary.size() < 3) return;
+    std::vector<Vector2> pixels;
+    pixels.reserve(boundary.size());
+    for (const Vector2 point : boundary) {
+        pixels.push_back(Vector2{point.x * static_cast<float>(currentWidth_),
+                                 point.y * static_cast<float>(currentHeight_)});
+    }
+    if (boundaryEnabled && boundaryThickness > 0.01f) {
+        const float radius = std::max(0.5f, boundaryThickness * 0.5f);
+        for (size_t i = 0; i < pixels.size(); ++i) {
+            DrawLineEx(pixels[i], pixels[(i + 1) % pixels.size()], boundaryThickness,
+                       boundaryColour);
+            DrawCircleV(pixels[i], radius, boundaryColour);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

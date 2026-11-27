@@ -20,9 +20,12 @@ public:
     const std::vector<NodeDef> &definitions() const { return definitions_; }
     std::vector<const NodeDef *> byCategory(const std::string &category) const;
     std::vector<std::string> categories() const;
-    // Ports of a Shader block follow the uniforms its .glsl file uses.
+    // Rebuilds a Shader block's ports and editable port parameters from its
+    // @pf-port metadata, falling back to source-used uniforms when absent.
     static bool applyShaderPorts(Node &node, const class ShaderLibrary &shaders,
                                  std::string *error = nullptr);
+    // Project key used for an exposed Shader port's unconnected value.
+    static std::string shaderPortParamKey(const std::string &binding);
     // Ports of an ADC/DAC follow their `channels` parameter: left, right, then
     // ch3, ch4, ... as Scalar ports.
     static void applyChannelPorts(Node &node);

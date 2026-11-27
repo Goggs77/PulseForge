@@ -18,6 +18,9 @@ namespace {
 
 int gNextId = 1;
 int gActiveSlider = -1;
+int gActiveKnob = -1;
+Vector2 gKnobOriginalMouse{};
+float gKnobDragFraction = 0.0f;
 int gCurveDragWidget = -1;
 int gCurveDragKey = -1;
 double gCaretBlink = 0.0;
@@ -458,6 +461,12 @@ int widgetId(int nodeId, const char *key) {
 
 void cancelEdits() {
     gActiveSlider = -1;
+    if (gActiveKnob != -1) {
+        SetMousePosition(static_cast<int>(gKnobOriginalMouse.x),
+                         static_cast<int>(gKnobOriginalMouse.y));
+        ShowCursor();
+        gActiveKnob = -1;
+    }
     textEditEnd();
     gCurveDragWidget = -1;
     gCurveDragKey = -1;
@@ -473,7 +482,8 @@ void cancelEdits() {
 void setModal(bool blocked) { gModal = blocked; }
 
 bool inputBlocked() {
-    return !gDrawingPopup && (gModal || gPopup.kind != PopupKind::None);
+    return gActiveKnob != -1 ||
+           (!gDrawingPopup && (gModal || gPopup.kind != PopupKind::None));
 }
 
 float roundness(Rectangle r, float radiusPx) {
@@ -823,6 +833,116 @@ bool intSlider(Rectangle r, const char *label, int *value, int lo, int hi, int s
 }
 
 bool sliderDragging(int stableId) { return stableId != 0 && gActiveSlider == stableId; }
+
+bool knob(Rectangle r, const char *label, float *value, float lo, float hi,
+          float defaultValue, float step, const char *format, int stableId,
+          bool logarithmic, float snapPercent, const char *unit) {
+    const Theme &t = theme();
+    const int id = stableId != 0 ? stableId : nextId();
+    const Vector2 mouse = GetMousePosition();
+    float before = *value;
+    const bool active = gActiveKnob == id;
+    const bool interactive = active || !inputBlocked();
+    const bool logTrack = logarithmic && lo > 0.0f && hi > lo;
+    auto toFraction = [&](float v) {
+        if (hi <= lo) return 0.0f;
+        if (!logTrack) return std::clamp((v - lo) / (hi - lo), 0.0f, 1.0f);
+        return std::clamp((std::log(std::clamp(v, lo, hi)) - std::log(lo)) /
+                              (std::log(hi) - std::log(lo)),
+                          0.0f, 1.0f);
+    };
+    auto fromFraction = [&](float position) {
+        if (!logTrack) return lo + position * (hi - lo);
+        return std::exp(std::log(lo) + position * (std::log(hi) - std::log(lo)));
+    };
+
+    const float titleHeight = s(16.0f);
+    const float inputHeight = s(21.0f);
+    const float gap = s(4.0f);
+    const float available = std::max(s(20.0f), r.height - titleHeight - inputHeight - gap * 2.0f);
+    const float radius = std::max(s(10.0f), std::min(r.width * 0.34f, available * 0.46f));
+    const Vector2 centre{r.x + r.width * 0.5f, r.y + titleHeight + gap + available * 0.5f};
+    const Rectangle dial{centre.x - radius, centre.y - radius, radius * 2.0f, radius * 2.0f};
+    const Rectangle input{r.x + (r.width - r.width * 0.82f) * 0.5f,
+                          r.y + r.height - inputHeight, r.width * 0.82f, inputHeight};
+
+    bool resetToDefault = false;
+    if (interactive && !active && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+        pointIn(dial, mouse)) {
+        const double now = GetTime();
+        const auto it = gLastClickTime.find(id);
+        if (it != gLastClickTime.end() && now - it->second < 0.35) {
+            *value = std::clamp(defaultValue, std::min(lo, hi), std::max(lo, hi));
+            gLastClickTime.erase(it);
+            resetToDefault = true;
+        } else {
+            gLastClickTime[id] = now;
+        }
+    }
+    if (interactive && !resetToDefault && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+        pointIn(dial, mouse)) {
+        gActiveKnob = id;
+        gKnobOriginalMouse = mouse;
+        gKnobDragFraction = toFraction(*value);
+        textEditEnd();
+        HideCursor();
+    }
+    if (gActiveKnob == id) {
+        HideCursor();
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+            gKnobDragFraction =
+                std::clamp(gKnobDragFraction - GetMouseDelta().y / s(180.0f), 0.0f, 1.0f);
+            float next = fromFraction(gKnobDragFraction);
+            const bool altBypass = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+            if (!altBypass && snapPercent > 0.0f) {
+                gKnobDragFraction = pf::snapSliderFraction(gKnobDragFraction, snapPercent);
+                next = fromFraction(gKnobDragFraction);
+            } else if (!altBypass && step > 0.0f) {
+                next = std::round(next / step) * step;
+            }
+            *value = std::clamp(next, std::min(lo, hi), std::max(lo, hi));
+        } else {
+            SetMousePosition(static_cast<int>(gKnobOriginalMouse.x),
+                             static_cast<int>(gKnobOriginalMouse.y));
+            ShowCursor();
+            gActiveKnob = -1;
+        }
+    }
+
+    const float fraction = toFraction(*value);
+    drawTextClipped(Rectangle{r.x, r.y, r.width, titleHeight}, label ? label : "", 10.5f,
+                    t.textDim, Align::Center);
+    DrawCircleV(Vector2{centre.x, centre.y + s(1.0f)}, radius, palette::withAlpha(BLACK, 0.22f));
+    DrawCircleV(centre, radius, active ? palette::modulate(t.panelRaised, 1.08f) : t.panelRaised);
+    DrawCircleLinesV(centre, radius, active ? t.accent : t.border);
+    const float ringRadius = radius * 0.82f;
+    const float ringThickness = std::max(s(2.5f), radius * 0.12f);
+    constexpr float startAngle = 135.0f;
+    constexpr float sweepAngle = 270.0f;
+    DrawRing(centre, std::max(1.0f, ringRadius - ringThickness), ringRadius, startAngle,
+             startAngle + sweepAngle, 40, palette::withAlpha(t.border, 0.55f));
+    if (fraction > 0.0f) {
+        DrawRing(centre, std::max(1.0f, ringRadius - ringThickness), ringRadius, startAngle,
+                 startAngle + sweepAngle * fraction, 40,
+                 active ? t.accent : palette::mix(t.accentDim, t.accent, 0.45f));
+    }
+    const float pointerAngle = (startAngle + sweepAngle * fraction) * 3.14159265f / 180.0f;
+    const Vector2 pointerStart{centre.x + std::cos(pointerAngle) * radius * 0.18f,
+                               centre.y + std::sin(pointerAngle) * radius * 0.18f};
+    const Vector2 pointerEnd{centre.x + std::cos(pointerAngle) * radius * 0.72f,
+                             centre.y + std::sin(pointerAngle) * radius * 0.72f};
+    DrawLineEx(pointerStart, pointerEnd, std::max(s(1.5f), radius * 0.08f), t.text);
+    DrawCircleV(centre, std::max(s(2.5f), radius * 0.12f), t.text);
+
+    if (floatField(input, value, std::min(lo, hi), std::max(lo, hi), format,
+                   static_cast<int>((static_cast<unsigned>(id) * 2246822519u) & 0x7FFFFFFFu) + 1,
+                   unit)) {
+        *value = std::clamp(*value, std::min(lo, hi), std::max(lo, hi));
+    }
+    return *value != before;
+}
+
+bool knobDragging(int stableId) { return stableId != 0 && gActiveKnob == stableId; }
 
 bool intField(Rectangle r, int *value, int lo, int hi, int stableId) {
     const Theme &t = theme();
@@ -1287,7 +1407,7 @@ bool colorField(Rectangle r, Color *value, int stableId) {
 // Plain numeric entry used by the matrix grid, where steppers would be too
 // cramped. Click to type, Enter commits, Escape cancels.
 bool floatField(Rectangle r, float *value, float lo, float hi, const char *format,
-                int stableId) {
+                int stableId, const char *unit) {
     const Theme &t = theme();
     const int id = stableId != 0 ? stableId : nextId();
     const bool interactive = !inputBlocked();
@@ -1325,7 +1445,11 @@ bool floatField(Rectangle r, float *value, float lo, float hi, const char *forma
     if (editing && gEdit.active() && gEdit.id == id) {
         textEditDraw(r, 11.5f, t.text, true);
     } else {
-        const std::string shown(TextFormat(format, static_cast<double>(*value)));
+        std::string shown(TextFormat(format, static_cast<double>(*value)));
+        if (unit && *unit) {
+            shown += ' ';
+            shown += unit;
+        }
         drawTextClipped(Rectangle{r.x + s(5.0f), r.y, r.width - s(10.0f), r.height}, shown.c_str(),
                         11.5f, t.text, Align::Center);
     }

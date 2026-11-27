@@ -7,8 +7,10 @@
 #include <sstream>
 #include <unordered_map>
 
+#include "core/MorphMask.h"
 #include "core/Registry.h"
 #include "render/Palette.h"
+#include "render/ShaderLibrary.h"
 
 namespace pf {
 
@@ -62,6 +64,7 @@ std::string paramKindName(ParamKind kind) {
         case ParamKind::Curve: return "curve";
         case ParamKind::Wave: return "wave";
         case ParamKind::Band: return "band";
+        case ParamKind::Region: return "region";
         default: return "float";
     }
 }
@@ -84,6 +87,19 @@ Color colorFromJson(const json::Value &value, Color fallback) {
     return Color{static_cast<unsigned char>(components[0]), static_cast<unsigned char>(components[1]),
                  static_cast<unsigned char>(components[2]),
                  static_cast<unsigned char>(count >= 4 ? components[3] : 255)};
+}
+
+std::vector<int> remapPortIndexesByIdentity(const std::vector<ShaderInput> &oldPorts,
+                                            const std::vector<PortDesc> &newPorts) {
+    std::vector<int> mapping(oldPorts.size(), -1);
+    for (size_t old = 0; old < oldPorts.size(); ++old) {
+        for (size_t port = 0; port < newPorts.size(); ++port) {
+            if (newPorts[port].identity() != oldPorts[old].uniform) continue;
+            mapping[old] = static_cast<int>(port);
+            break;
+        }
+    }
+    return mapping;
 }
 
 }  // namespace
@@ -159,6 +175,15 @@ double Project::audioTimeAt(double playhead, double clipDuration) const {
 
 double Project::playheadForClipPosition(double clipPosition) const {
     return std::max(0.0, clipPosition - video.trimStart);
+}
+
+int Project::audioOverviewBucketAt(double timelineTime, double clipDuration, int buckets) const {
+    if (clipDuration <= 0.0 || buckets <= 0) return -1;
+    const double clipTime = video.trimStart + timelineTime;
+    if (clipTime < 0.0 || clipTime >= clipDuration) return -1;
+    const double normalized = clipTime / clipDuration;
+    return std::clamp(static_cast<int>(normalized * static_cast<double>(buckets)), 0,
+                      buckets - 1);
 }
 
 std::vector<std::string> supportedContainers() { return {"mp4", "webm", "mkv", "mov", "avi"}; }
@@ -647,7 +672,7 @@ bool Project::ensureAudioOutput() {
 json::Value Project::toJson(const std::string &projectDir) const {
     json::Value root = json::Value::makeObject();
     root.set("application", "PulseForge");
-    root.set("version", 2);
+    root.set("version", 3);
     root.set("name", name);
 
     json::Value meta = json::Value::makeObject();
@@ -728,6 +753,27 @@ json::Value Project::toJson(const std::string &projectDir) const {
                         keys.push(std::move(keyValue));
                     }
                     params.set(param.key, std::move(keys));
+                    break;
+                }
+                case ParamKind::Region: {
+                    json::Value region = json::Value::makeObject();
+                    json::Value points = json::Value::makeArray();
+                    json::Value tangents = json::Value::makeArray();
+                    for (const Vector2 point : param.regionPoints) {
+                        json::Value pairValue = json::Value::makeArray();
+                        pairValue.push(json::Value::makeNumber(point.x));
+                        pairValue.push(json::Value::makeNumber(point.y));
+                        points.push(std::move(pairValue));
+                    }
+                    for (const Vector2 tangent : param.regionTangents) {
+                        json::Value pairValue = json::Value::makeArray();
+                        pairValue.push(json::Value::makeNumber(tangent.x));
+                        pairValue.push(json::Value::makeNumber(tangent.y));
+                        tangents.push(std::move(pairValue));
+                    }
+                    region.set("points", std::move(points));
+                    region.set("tangents", std::move(tangents));
+                    params.set(param.key, std::move(region));
                     break;
                 }
                 default:
@@ -867,7 +913,19 @@ bool Project::fromJson(const json::Value &root, const std::string &projectDir, s
             }
             Registry::applySpectrumPreset(*node);
         }
+        if (resolvedKind == "render.shader" && shaders) {
+            // Read the path before expanding the parameter schema. The metadata
+            // in that file decides which value parameters exist, so they have to
+            // be present when the saved values are applied below.
+            if (params.has("shader")) {
+                node->setText("shader", params["shader"].asString(node->pstr("shader")));
+            }
+            Registry::applyShaderPorts(*node, *shaders);
+        }
         for (Param &param : node->params) {
+            // Shader feedback is derived from executable source, not a saved UI
+            // toggle. Keep the value installed by applyShaderPorts above.
+            if (resolvedKind == "render.shader" && param.key == "useFeedback") continue;
             if (!params.has(param.key)) continue;
             const json::Value &value = params[param.key];
             switch (param.kind) {
@@ -892,7 +950,33 @@ bool Project::fromJson(const json::Value &root, const std::string &projectDir, s
                     }
                     break;
                 }
+                case ParamKind::Region: {
+                    if (!value.isObject() || !value["points"].isArray()) break;
+                    param.regionPoints.clear();
+                    param.regionTangents.clear();
+                    const json::Value &points = value["points"];
+                    for (size_t p = 0; p < points.size(); ++p) {
+                        const json::Value &pairValue = points.at(p);
+                        if (!pairValue.isArray() || pairValue.size() < 2) continue;
+                        param.regionPoints.push_back(
+                            Vector2{pairValue.at(0).asFloat(), pairValue.at(1).asFloat()});
+                    }
+                    const json::Value &tangents = value["tangents"];
+                    if (tangents.isArray()) {
+                        for (size_t t = 0; t < tangents.size(); ++t) {
+                            const json::Value &pairValue = tangents.at(t);
+                            if (!pairValue.isArray() || pairValue.size() < 2) continue;
+                            param.regionTangents.push_back(
+                                Vector2{pairValue.at(0).asFloat(), pairValue.at(1).asFloat()});
+                        }
+                    }
+                    normalizeMorphMask(&param);
+                    break;
+                }
                 default: param.value = value.asFloat(param.value); break;
+            }
+            if (resolvedKind == "render.shader" && param.kind == ParamKind::Float) {
+                param.value = std::clamp(param.value, param.minValue, param.maxValue);
             }
             if (param.kind == ParamKind::Curve) normalizeCurve(&param);
             if (legacyGeometry && !geometryToSpectrum && param.key == "shape") {
@@ -925,19 +1009,25 @@ bool Project::fromJson(const json::Value &root, const std::string &projectDir, s
         }
         // Spectrum's parameter list follows its preset, not the definition, so
         // it was rebuilt above instead of adopting the default schema.
-        if (resolvedKind != "render.spectrum") node->ensureParams(*node->def);
+        if (resolvedKind != "render.spectrum" && resolvedKind != "render.shader") {
+            node->ensureParams(*node->def);
+        }
         if (resolvedKind == "dsp.adc" || resolvedKind == "dsp.dac") {
             Registry::applyChannelPorts(*node);
         }
-        // The Shader block's ports follow its file, so they have to exist before
-        // the saved connections are validated below.
-        if (resolvedKind == "render.shader" && shaders) {
-            Registry::applyShaderPorts(*node, *shaders);
+        if (resolvedKind == "render.shader" && shaders && !legacyShaderPass &&
+            projectVersion < 3) {
+            std::string source;
+            if (shaders->readSource(node->pstr("shader"), &source)) {
+                const std::vector<ShaderInput> oldPorts = ShaderLibrary::scanInputs(source);
+                migration.portMap = remapPortIndexesByIdentity(oldPorts, node->inputPorts());
+                legacy[node->id] = migration;
+            }
         }
         if (legacyShaderPass) {
             if (resolvedKind == "render.shader") {
-                // Old ports: Prev, u0..u7, Vector2, Vector3, Vector4, Matrix.
-                const char *names[] = {"Prev",  "u0",       "u1",       "u2",
+                // Old ports: Prev (now uPrev), u0..u7, Vector2/3/4, Matrix.
+                const char *names[] = {"uPrev", "u0",       "u1",       "u2",
                                        "u3",    "u4",       "u5",       "u6",
                                        "u7",    "Vector2",  "Vector3",  "Vector4",
                                        "Matrix"};
@@ -949,7 +1039,7 @@ bool Project::fromJson(const json::Value &root, const std::string &projectDir, s
                         wanted = "uUser[" + std::to_string(old - 1) + "]";
                     }
                     for (size_t port = 0; port < ports.size(); ++port) {
-                        if (ports[port].name == wanted) {
+                        if (ports[port].identity() == wanted) {
                             migration.portMap[static_cast<size_t>(old)] =
                                 static_cast<int>(port);
                             break;

@@ -459,25 +459,6 @@ void prepareEmbeddedAudio(UiState &state) {
     project.audio.transcodedRate = outputRate;
 }
 
-// Cheap identity of the Audio Output wiring, used to notice a rewire while the
-// transport is running. Parameter edits are picked up on the next Play.
-std::string monitorRouteIdentity(const UiState &state) {
-    const Project &project = state.project;
-    const int sink = project.graph.audioSinkNodeId();
-    if (sink == 0) return "none";
-    const Link *link = project.graph.findInputLink(sink, 0);
-    if (!link) return "open";
-    const Node *source = project.graph.find(link->fromNode);
-    if (!source || !source->enabled) return "open";
-    char text[320];
-    const size_t channels =
-        static_cast<size_t>(Exporter::audioOutputChannels(project));
-    std::snprintf(text, sizeof(text), "%d:%s|%zu|%s|%.4f|%.4f", source->id,
-                  source->kind.c_str(), channels, project.audio.path.c_str(),
-                  project.video.trimStart, project.effectiveDuration(project.audio.duration));
-    return text;
-}
-
 // Full fingerprint of everything the rendered track depends on; the view is
 // excluded so panning and the playhead do not invalidate it.
 std::string monitorRenderKey(const UiState &state) {
@@ -634,14 +615,12 @@ void refreshShaderPorts(UiState &state, Node &node, bool force) {
     const std::string path = node.pstr("shader");
     const auto it = state.shaderPortKey.find(node.id);
     if (!force && it != state.shaderPortKey.end() && it->second == path) return;
-    state.shaderPortKey[node.id] = path;
-    std::vector<std::string> previousPorts;
-    previousPorts.reserve(node.inputPorts().size());
-    for (const PortDesc &port : node.inputPorts()) previousPorts.push_back(port.name);
+    const std::vector<PortDesc> previousPorts = node.inputPorts();
     std::string error;
     if (!Registry::applyShaderPorts(node, state.renderer.shaders(), &error)) {
         setStatus(state, "Shader inputs: " + error, true);
     } else {
+        state.shaderPortKey[node.id] = path;
         state.project.graph.remapInputLinks(node.id, previousPorts);
         state.previewEvaluation.reset();
     }
@@ -665,7 +644,7 @@ void startPlayback(UiState &state) {
         return;
     }
     state.monitorRenderKey = monitorRenderKey(state);
-    state.monitorRoute = monitorRouteIdentity(state);
+    state.monitorRoute = Exporter::audioRouteIdentity(state.project);
     state.liveAudioFrame = static_cast<int>(std::floor(
         std::max(0.0, state.playhead) * std::max(1.0, state.project.video.fps)));
     state.playing = true;
@@ -1831,6 +1810,16 @@ int runApp(int argc, char **argv) {
             continue;
         }
 
+        if (!dialogOpen(state) && !ui::keyboardCaptured() && IsKeyPressed(KEY_F5)) {
+            const int reloaded = state.renderer.shaders().reloadChanged();
+            for (Node &node : state.project.graph.nodes) {
+                refreshShaderPorts(state, node, true);
+            }
+            char message[64];
+            std::snprintf(message, sizeof(message), "Reloaded %d shader(s)", reloaded);
+            setStatus(state, message);
+        }
+
         // ---- window and layout -------------------------------------------
         // The whole editor follows the window size, so the layout is recomputed
         // every frame; the CrystalGUI chrome is rebuilt whenever the size
@@ -1877,7 +1866,7 @@ int runApp(int argc, char **argv) {
             // Rewiring the Audio Output while the transport runs takes effect
             // immediately: rebuild the monitor from the new route and resume at
             // the current playhead.
-            const std::string route = monitorRouteIdentity(state);
+            const std::string route = Exporter::audioRouteIdentity(state.project);
             if (route != state.monitorRoute) {
                 state.clip.stopPreview();
                 std::string monitorError;

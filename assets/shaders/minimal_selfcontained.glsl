@@ -1,4 +1,5 @@
 #version 330
+// @pf-ports v1
 // A shader that declares #version itself is used verbatim, so it must declare
 // everything it needs. Use this form when porting existing GLSL.
 

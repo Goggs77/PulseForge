@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "core/MorphMask.h"
 #include "core/Registry.h"
 #include "dsp/Analysis.h"
 #include "export/FFmpeg.h"
@@ -52,6 +53,9 @@ void finishInspectorScroll(UiState &state, Rectangle view, float cursorBottom) {
                       &state.inspectorScroll, contentHeight, usable);
     }
 }
+
+void drawMorphRegionEditor(UiState &state, Node &node, Param &param, Rectangle &cursor);
+void drawMorphMaskParams(UiState &state, Node &node, Rectangle &cursor);
 
 void drawParam(UiState &state, Node &node, Param &param, Rectangle &cursor) {
     const ui::Theme &t = ui::theme();
@@ -211,6 +215,10 @@ void drawParam(UiState &state, Node &node, Param &param, Rectangle &cursor) {
             break;
         }
 
+        case ParamKind::Region:
+            drawMorphRegionEditor(state, node, param, cursor);
+            break;
+
         case ParamKind::Matrix: {
             // A grid of numeric boxes: the diagonal identity is visible at a
             // glance, which sliders never made clear.
@@ -269,6 +277,343 @@ void drawParam(UiState &state, Node &node, Param &param, Rectangle &cursor) {
             cursor.y += kRow() + px(18.0f);
             break;
     }
+}
+
+Param *shaderPortParam(Node &node, const PortDesc &port) {
+    if (port.type != PortType::Scalar && port.type != PortType::Color) return nullptr;
+    return node.find(Registry::shaderPortParamKey(port.identity()));
+}
+
+void drawShaderPort(UiState &state, Node &node, const PortDesc &port, Rectangle &cursor) {
+    if (Param *param = shaderPortParam(node, port)) {
+        drawParam(state, node, *param, cursor);
+        return;
+    }
+    const ui::Theme &t = ui::theme();
+    const float labelWidth = labelWidthFor(cursor);
+    ui::drawTextClipped(Rectangle{cursor.x, cursor.y, labelWidth, kRow()}, port.name.c_str(), 12.0f,
+                        t.textDim);
+    ui::drawTextClipped(
+        Rectangle{cursor.x + labelWidth, cursor.y, cursor.width - labelWidth, kRow()},
+        portTypeName(port.type), 11.0f, palette::withAlpha(t.textDim, 0.8f));
+    cursor.y += kRow() + kGap();
+}
+
+float parameterDefault(const Node &node, const Param &param) {
+    if (node.def) {
+        for (const Param &defaults : node.def->params) {
+            if (defaults.key == param.key) {
+                return defaults.kind == ParamKind::Int ? static_cast<float>(defaults.intValue())
+                                                       : defaults.value;
+            }
+        }
+    }
+    return param.value;
+}
+
+const char *inspectorKnobUnit(const Node &node, const Param &param) {
+    // Every plain Gain knob is a linear multiplier. Dynamics' pre/post stages
+    // are the only current knobbed gains whose internal algorithm uses dB.
+    if (param.label == "Gain") return "x";
+    if (node.kind == "dsp.dynamics" && (param.key == "preGain" || param.key == "postGain")) {
+        return "dB";
+    }
+    return nullptr;
+}
+
+template <typename ParamAt>
+void drawKnobParams(UiState &state, Node &node, size_t count, ParamAt paramAt,
+                    Rectangle &cursor) {
+    if (count == 0) return;
+    const int columns = count >= 4 && cursor.width >= ui::s(240.0f)
+                            ? 4
+                            : (count >= 2 ? 2 : 1);
+    const float gap = ui::s(5.0f);
+    const float cellWidth =
+        (cursor.width - gap * static_cast<float>(columns - 1)) / static_cast<float>(columns);
+    const float cellHeight = ui::s(108.0f);
+    for (size_t rowStart = 0; rowStart < count;
+         rowStart += static_cast<size_t>(columns)) {
+        const size_t rowEnd = std::min(count, rowStart + static_cast<size_t>(columns));
+        for (size_t i = rowStart; i < rowEnd; ++i) {
+            Param *param = paramAt(i);
+            if (!param || param->kind != ParamKind::Float) continue;
+            const size_t column = i - rowStart;
+            const Rectangle cell{cursor.x + static_cast<float>(column) * (cellWidth + gap),
+                                 cursor.y, cellWidth, cellHeight};
+            const int knobId = ui::widgetId(node.id, param->key.c_str());
+            float displayed = param->value;
+            float effective = 0.0f;
+            if (!ui::knobDragging(knobId) && node.effectiveParam(param->key, &effective)) {
+                displayed = std::clamp(effective, std::min(param->minValue, param->maxValue),
+                                       std::max(param->minValue, param->maxValue));
+            }
+            const std::string defaultFormat = param->logarithmic ? "%.0f Hz" : "%.3g";
+            const char *format =
+                param->valueFormat.empty() ? defaultFormat.c_str() : param->valueFormat.c_str();
+            if (ui::knob(cell, param->label.c_str(), &displayed, param->minValue,
+                         param->maxValue, parameterDefault(node, *param), param->step, format,
+                         knobId, param->logarithmic, param->snapPercent,
+                         inspectorKnobUnit(node, *param))) {
+                param->value = displayed;
+                state.project.dirty = true;
+            }
+        }
+        cursor.y += cellHeight + ui::s(4.0f);
+    }
+}
+
+void drawKnobGrid(UiState &state, Node &node, const char *const *keys, size_t count,
+                  Rectangle &cursor) {
+    drawKnobParams(state, node, count,
+                   [&](size_t i) { return node.find(keys[i]); }, cursor);
+}
+
+bool usesInspectorKnob(const Node &node, const Param &param) {
+    if (!node.def || param.kind != ParamKind::Float) return false;
+    return node.def->category == "Math" || node.def->category == "DSP";
+}
+
+void drawInspectorParams(UiState &state, Node &node, Rectangle &cursor) {
+    std::string currentGroup;
+    for (size_t i = 0; i < node.params.size();) {
+        Param &param = node.params[i];
+        if (!inspectorParamVisible(node, param)) {
+            ++i;
+            continue;
+        }
+        if (param.group != currentGroup) {
+            currentGroup = param.group;
+            if (!currentGroup.empty()) {
+                ui::sectionHeader(Rectangle{cursor.x, cursor.y, cursor.width, px(18.0f)},
+                                  currentGroup.c_str());
+                cursor.y += px(24.0f);
+            }
+        }
+        if (!usesInspectorKnob(node, param)) {
+            drawParam(state, node, param, cursor);
+            ++i;
+            continue;
+        }
+
+        // Only consecutive Float parameters from the same section form a knob
+        // row. Enums, switches and integer steppers stay in their original
+        // relative order and get their existing controls.
+        size_t runEnd = i;
+        while (runEnd < node.params.size()) {
+            Param &candidate = node.params[runEnd];
+            if (!inspectorParamVisible(node, candidate) || candidate.group != currentGroup ||
+                !usesInspectorKnob(node, candidate)) {
+                break;
+            }
+            ++runEnd;
+        }
+        drawKnobParams(state, node, runEnd - i,
+                       [&](size_t offset) { return &node.params[i + offset]; }, cursor);
+        i = runEnd;
+    }
+}
+
+void drawMorphMaskParams(UiState &state, Node &node, Rectangle &cursor) {
+    if (Param *region = node.find("region")) {
+        ui::sectionHeader(Rectangle{cursor.x, cursor.y, cursor.width, px(18.0f)}, "Shape");
+        cursor.y += px(24.0f);
+        drawParam(state, node, *region, cursor);
+    }
+
+    ui::sectionHeader(Rectangle{cursor.x, cursor.y, cursor.width, px(18.0f)}, "Morph");
+    cursor.y += px(24.0f);
+    const char *morphKeys[] = {"conv", "scale", "smoothness", "interpolation"};
+    drawKnobGrid(state, node, morphKeys,
+                 sizeof(morphKeys) / sizeof(morphKeys[0]), cursor);
+    if (Param *centre = node.find("centreMode")) drawParam(state, node, *centre, cursor);
+
+    ui::sectionHeader(Rectangle{cursor.x, cursor.y, cursor.width, px(18.0f)}, "Colours");
+    cursor.y += px(24.0f);
+    for (const char *key : {"interior", "exterior", "boundaryColor"}) {
+        if (Param *colour = node.find(key)) drawParam(state, node, *colour, cursor);
+    }
+
+    ui::sectionHeader(Rectangle{cursor.x, cursor.y, cursor.width, px(18.0f)},
+                      "Boundary & post effect");
+    cursor.y += px(24.0f);
+    if (Param *enabled = node.find("boundaryEnabled")) {
+        drawParam(state, node, *enabled, cursor);
+    }
+    const char *outputKeys[] = {"boundaryThickness", "blur"};
+    drawKnobGrid(state, node, outputKeys, sizeof(outputKeys) / sizeof(outputKeys[0]), cursor);
+}
+
+void drawMorphRegionEditor(UiState &state, Node &node, Param &param, Rectangle &cursor) {
+    const ui::Theme &t = ui::theme();
+    ui::drawTextClipped(Rectangle{cursor.x, cursor.y, cursor.width, px(16.0f)},
+                        param.label.c_str(), 12.0f, t.textDim);
+    cursor.y += px(18.0f);
+
+    const float editorHeight = px(250.0f);
+    const Rectangle editor{cursor.x, cursor.y, cursor.width, editorHeight};
+    DrawRectangleRounded(editor, 0.025f, 5, t.panelAlt);
+
+    auto toScreen = [&](Vector2 point) {
+        return Vector2{editor.x + std::clamp(point.x, 0.0f, 1.0f) * editor.width,
+                       editor.y + std::clamp(point.y, 0.0f, 1.0f) * editor.height};
+    };
+    auto toRegion = [&](Vector2 point) {
+        return Vector2{std::clamp((point.x - editor.x) / std::max(1.0f, editor.width), 0.0f,
+                                  1.0f),
+                       std::clamp((point.y - editor.y) / std::max(1.0f, editor.height), 0.0f,
+                                  1.0f)};
+    };
+
+    auto effective = [&](const char *key, float fallback) {
+        float value = fallback;
+        return node.effectiveParam(key, &value) ? value : node.pfloat(key, fallback);
+    };
+    const MorphMaskGeometry geometry =
+        evaluateMorphMask(param, effective("conv", 0.0f), effective("scale", 1.0f),
+                          effective("smoothness", 0.0f), effective("interpolation", 0.07f),
+                          node.pint("centreMode", 0));
+    if (geometry.boundary.size() >= 3) {
+        const Color exterior = node.pcolor("exterior");
+        const Color interior = node.pcolor("interior");
+        DrawRectangleRec(editor, exterior);
+        const Vector2 centre = toScreen(geometry.centre);
+        for (size_t i = 0; i < geometry.boundary.size(); ++i) {
+            const Vector2 a = toScreen(geometry.boundary[i]);
+            const Vector2 b = toScreen(geometry.boundary[(i + 1) % geometry.boundary.size()]);
+            DrawTriangle(centre, a, b, interior);
+        }
+        if (node.pbool("boundaryEnabled", true)) {
+            const Color boundary = node.pcolor("boundaryColor");
+            const float thickness =
+                std::clamp(node.pfloat("boundaryThickness", 3.0f) * 0.45f, 1.0f, 5.0f);
+            for (size_t i = 0; i < geometry.boundary.size(); ++i) {
+                DrawLineEx(toScreen(geometry.boundary[i]),
+                           toScreen(geometry.boundary[(i + 1) % geometry.boundary.size()]),
+                           thickness, boundary);
+            }
+        }
+    }
+
+    const Vector2 mouse = GetMousePosition();
+    const bool inside = !ui::inputBlocked() && ui::hovered(editor);
+    int hoverPoint = -1;
+    int hoverKind = 0;
+    float hoverDistance = ui::s(10.0f);
+    for (size_t i = 0; i < param.regionPoints.size(); ++i) {
+        const Vector2 point = toScreen(param.regionPoints[i]);
+        const float pointDistance = ui::distance(point, mouse);
+        if (pointDistance < hoverDistance) {
+            hoverDistance = pointDistance;
+            hoverPoint = static_cast<int>(i);
+            hoverKind = 0;
+        }
+    }
+    for (size_t i = 0; i < param.regionPoints.size() &&
+                       i < param.regionTangents.size();
+         ++i) {
+        const Vector2 handle =
+            toScreen(Vector2{param.regionPoints[i].x + param.regionTangents[i].x,
+                             param.regionPoints[i].y + param.regionTangents[i].y});
+        const float tangentDistance = ui::distance(handle, mouse);
+        if (tangentDistance < hoverDistance) {
+            hoverDistance = tangentDistance;
+            hoverPoint = static_cast<int>(i);
+            hoverKind = 1;
+        }
+    }
+    if (inside && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && hoverPoint >= 0) {
+        state.morphDragNode = node.id;
+        state.morphDragPoint = hoverPoint;
+        state.morphDragKind = hoverKind;
+        state.morphSelectedNode = node.id;
+        state.morphSelectedPoint = hoverPoint;
+    }
+    if (state.morphDragNode == node.id && state.morphDragPoint >= 0 &&
+        IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
+        state.morphDragPoint < static_cast<int>(param.regionPoints.size())) {
+        const size_t index = static_cast<size_t>(state.morphDragPoint);
+        const Vector2 region = toRegion(mouse);
+        if (state.morphDragKind == 0) {
+            param.regionPoints[index] = region;
+        } else {
+            param.regionTangents[index] =
+                Vector2{region.x - param.regionPoints[index].x,
+                        region.y - param.regionPoints[index].y};
+        }
+        normalizeMorphMask(&param);
+        state.project.dirty = true;
+    }
+    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        state.morphDragNode = 0;
+        state.morphDragPoint = -1;
+    }
+
+    for (size_t i = 0; i < param.regionPoints.size() &&
+                       i < param.regionTangents.size();
+         ++i) {
+        const Vector2 point = toScreen(param.regionPoints[i]);
+        const Vector2 tangent =
+            toScreen(Vector2{param.regionPoints[i].x + param.regionTangents[i].x,
+                             param.regionPoints[i].y + param.regionTangents[i].y});
+        DrawLineEx(point, tangent, 1.0f, palette::withAlpha(t.warn, 0.8f));
+        DrawCircleV(tangent, ui::s(3.5f), palette::withAlpha(t.warn, 0.9f));
+        const bool selected =
+            state.morphSelectedNode == node.id && state.morphSelectedPoint == static_cast<int>(i);
+        DrawCircleV(point, ui::s(selected ? 5.5f : 4.5f),
+                    selected ? t.accentAlt : t.accent);
+        DrawCircleLinesV(point, ui::s(selected ? 5.5f : 4.5f),
+                         palette::withAlpha(t.text, 0.85f));
+    }
+    DrawRectangleLinesEx(editor, 1.0f, t.border);
+
+    cursor.y += editorHeight + px(8.0f);
+    const float buttonWidth = (cursor.width - px(6.0f)) * 0.5f;
+    if (ui::smallButton(Rectangle{cursor.x, cursor.y, buttonWidth, px(22.0f)}, "Add point")) {
+        if (param.regionPoints.size() >= 3 &&
+            param.regionPoints.size() < static_cast<size_t>(kMorphMaskMaxPoints)) {
+            const size_t count = param.regionPoints.size();
+            size_t insert = count;
+            if (state.morphSelectedNode == node.id &&
+                state.morphSelectedPoint >= 0 &&
+                state.morphSelectedPoint < static_cast<int>(count)) {
+                insert = static_cast<size_t>(state.morphSelectedPoint) + 1;
+            }
+            const Vector2 previous = param.regionPoints[(insert + count - 1) % count];
+            const Vector2 next = param.regionPoints[insert % count];
+            const Vector2 tangentPrevious =
+                param.regionTangents[(insert + count - 1) % count];
+            const Vector2 tangentNext = param.regionTangents[insert % count];
+            param.regionPoints.insert(
+                param.regionPoints.begin() + static_cast<long>(insert),
+                Vector2{(previous.x + next.x) * 0.5f, (previous.y + next.y) * 0.5f});
+            param.regionTangents.insert(
+                param.regionTangents.begin() + static_cast<long>(insert),
+                Vector2{(tangentPrevious.x + tangentNext.x) * 0.5f,
+                        (tangentPrevious.y + tangentNext.y) * 0.5f});
+            state.morphSelectedNode = node.id;
+            state.morphSelectedPoint = static_cast<int>(insert);
+            state.project.dirty = true;
+        }
+    }
+    if (ui::smallButton(Rectangle{cursor.x + buttonWidth + px(6.0f), cursor.y, buttonWidth,
+                                  px(22.0f)},
+                        "Delete point")) {
+        if (param.regionPoints.size() > 3 && state.morphSelectedNode == node.id &&
+            state.morphSelectedPoint >= 0 &&
+            state.morphSelectedPoint < static_cast<int>(param.regionPoints.size())) {
+            const size_t index = static_cast<size_t>(state.morphSelectedPoint);
+            param.regionPoints.erase(param.regionPoints.begin() + static_cast<long>(index));
+            if (index < param.regionTangents.size()) {
+                param.regionTangents.erase(param.regionTangents.begin() +
+                                           static_cast<long>(index));
+            }
+            state.morphSelectedPoint =
+                std::min(static_cast<int>(index), static_cast<int>(param.regionPoints.size()) - 1);
+            state.project.dirty = true;
+        }
+    }
+    cursor.y += px(28.0f);
 }
 
 void drawDescription(Rectangle &cursor, const std::string &description) {
@@ -598,7 +943,8 @@ void drawInspector(UiState &state, Rectangle bounds) {
 
     drawDescription(cursor, node->def->description);
 
-    {
+    const bool shaderNode = node->kind == "render.shader";
+    if (!shaderNode) {
         std::string inputs;
         for (const PortDesc &port : node->inputPorts()) {
             if (!inputs.empty()) inputs += ", ";
@@ -622,47 +968,47 @@ void drawInspector(UiState &state, Rectangle bounds) {
     }
 
     cursor.y += px(6.0f);
-    std::string currentGroup;
-    for (Param &param : node->params) {
-        if (!inspectorParamVisible(*node, param)) continue;
-        if (param.group != currentGroup) {
-            currentGroup = param.group;
-            if (!currentGroup.empty()) {
-                ui::sectionHeader(Rectangle{cursor.x, cursor.y, cursor.width, px(18.0f)},
-                                  currentGroup.c_str());
-                cursor.y += px(24.0f);
-            }
-        }
-        drawParam(state, *node, param, cursor);
-    }
+    if (shaderNode) {
+        ui::sectionHeader(Rectangle{cursor.x, cursor.y, cursor.width, px(18.0f)}, "Shader");
+        cursor.y += px(24.0f);
+        if (Param *file = node->find("shader")) drawParam(state, *node, *file, cursor);
 
-    cursor.y += px(4.0f);
-    if (node->kind == "render.shader") {
-        // The path is picked with the generic Browse button under the file
-        // parameter; the ports follow that file, so they are rebuilt whenever
-        // the path changes.
-        if (ui::button(Rectangle{cursor.x, cursor.y, cursor.width, px(26.0f)}, "Reload shaders")) {
+        // The path drives the exposed-port schema, so update it before drawing
+        // the rows the user sees.
+        refreshShaderPorts(state, *node);
+        if (ui::button(Rectangle{cursor.x, cursor.y, cursor.width, px(26.0f)},
+                       "Reload shaders")) {
             const int reloaded = state.renderer.shaders().reloadChanged();
             char message[64];
             std::snprintf(message, sizeof(message), "Reloaded %d shader(s)", reloaded);
             setStatus(state, message);
             refreshShaderPorts(state, *node, true);
         }
-        refreshShaderPorts(state, *node);
         cursor.y += px(32.0f);
 
-        // What the file asks for, so the port list is self-explanatory.
-        if (!node->pstr("shader").empty()) {
-            std::string ports;
+        ui::sectionHeader(Rectangle{cursor.x, cursor.y, cursor.width, px(18.0f)}, "Ports");
+        cursor.y += px(24.0f);
+        if (node->inputPorts().empty()) {
+            ui::drawTextClipped(
+                Rectangle{cursor.x, cursor.y, cursor.width, px(16.0f)},
+                node->pstr("shader").empty() ? "Select a shader to expose its inputs."
+                                             : "This shader exposes no inputs.",
+                11.0f, palette::withAlpha(t.textDim, 0.85f));
+            cursor.y += px(20.0f);
+        } else {
             for (const PortDesc &port : node->inputPorts()) {
-                if (!ports.empty()) ports += ", ";
-                ports += port.name;
+                drawShaderPort(state, *node, port, cursor);
             }
-            ui::drawTextClipped(Rectangle{cursor.x, cursor.y, cursor.width, px(16.0f)},
-                                ("inputs: " + ports).c_str(), 10.5f, t.textDim);
-            cursor.y += px(18.0f);
+        }
+    } else {
+        if (node->kind == "render.morph_mask") {
+            drawMorphMaskParams(state, *node, cursor);
+        } else {
+            drawInspectorParams(state, *node, cursor);
         }
     }
+
+    cursor.y += px(4.0f);
     if (ui::button(Rectangle{cursor.x, cursor.y, cursor.width, px(26.0f)}, "Delete block")) {
         deleteSelectedNode(state);
         ui::endScroll();

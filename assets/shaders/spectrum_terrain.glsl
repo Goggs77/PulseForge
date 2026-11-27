@@ -1,4 +1,9 @@
 // Spectrum terrain: a wireframe landscape whose height comes from the spectrum.
+// @pf-ports v1
+// @pf-port {"name":"Audio analysis","type":"analysis","binding":"analysis"}
+// @pf-port {"name":"Horizon","type":"scalar","binding":"uUser[3]","min":-1,"max":1,"default":0,"step":0.01}
+// @pf-port {"name":"Sky colour","type":"color","binding":"uColorA"}
+// @pf-port {"name":"Grid colour","type":"color","binding":"uColorB"}
 
 void main() {
     vec2 uv = pfUv();

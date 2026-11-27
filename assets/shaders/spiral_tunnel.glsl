@@ -1,4 +1,10 @@
 // Spiral tunnel.
+// @pf-ports v1
+// @pf-port {"name":"Audio analysis","type":"analysis","binding":"analysis"}
+// @pf-port {"name":"Twist","type":"scalar","binding":"uUser[0]","min":-1,"max":1,"default":0,"step":0.01}
+// @pf-port {"name":"Feedback mix","type":"scalar","binding":"uUser[1]","min":0,"max":1,"default":0,"step":0.01}
+// @pf-port {"name":"Core colour","type":"color","binding":"uColorA"}
+// @pf-port {"name":"Band colour","type":"color","binding":"uColorB"}
 //
 // Files that do not start with #version get the PulseForge preamble prepended,
 // so everything declared there is available: uv in fragTexCoord, pfPrev(),

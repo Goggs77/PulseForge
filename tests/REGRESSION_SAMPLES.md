@@ -33,6 +33,11 @@ fixture path.
 | `shader_uniform_spacing` | Whitespace-qualified `uUser [ n ]` slots still produce ports |
 | `shader_string_literals` | Tokens inside shader string literals cannot fabricate graph ports |
 | `shader_link_remap` | Shader links survive port reordering by uniform name |
+| `shader_port_metadata` | Shader comments define port order, names, types, Scalar ranges, defaults and persisted controls |
+| `shader_metadata_fallback` | Malformed Shader metadata safely falls back to legacy source-derived names |
+| `shader_legacy_port_schema` | Version 2 Shader link indexes migrate to metadata bindings by identity |
+| `morph_mask_render` | Morph Mask persists point/tangent geometry, exposes numeric modulation ports, renders its default star with two-pass blur, and filters collinear spurs/shared-vertex pinches |
+| `morph_mask_self_intersection` | Crossing Morph Mask borders use even-odd coverage without missing fill regions |
 | `audio_end_padding` | An audio-rate window past source EOF is silent and full length |
 | `export_state_isolation` | Preview DSP state cannot change processed export samples |
 | `audio_progress_units` | Audio pre-pass progress is measured and labelled in samples per second |
@@ -55,6 +60,8 @@ fixture path.
 | `processed_end_padding` | Processed exports remain full length and zero-fill after EOF |
 | `fractional_export_window` | Fractional trim/start/end values map to one consistent frame range |
 | `video_pass_audio_reuse` | The video pass skips audio-only ADC/DAC regions already rendered |
+| `timeline_waveform_duration` | Manual project duration zooms the audio overview and leaves post-audio silence |
+| `node_spawn_zoom` | New blocks remain inside the visible canvas at high pan/zoom |
 | `saved_media_metadata` | Opening a project refreshes stale media fields from the file |
 | `direct_preview_clock` | Direct-source preview derives playhead time from the audio clock |
 | `failed_import_rollback` | A failed decode leaves the current project media untouched |
@@ -69,6 +76,7 @@ fixture path.
 | `trigger_outputs` | Guard and Beat Pulse emit the correct Trigger values and reset cleanly |
 | `amount_vca_semantics` | Amount is dry/wet mix, Gain is dB, Curve blends cbrt, and step 1 quantizes to {-1, 0, 1} |
 | `amount_vca_migration` | Version 1 Amount / VCA parameters migrate to version 2 semantics |
+| `adc_dac_live_rewire` | ADC/DAC graph edits change the monitor route without requiring stop/play |
 
 The main self test still exercises editor-only lifecycle behaviour that cannot be
 serialized as a graph, including Self Reference invalidation, transport ownership,

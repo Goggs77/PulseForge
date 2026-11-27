@@ -99,6 +99,12 @@ struct UiState {
     // Mouse offset from the handle at the moment of the grab, so clicking a
     // handle does not nudge it.
     float sliceDragGrab = 0.0f;
+    // Morph Mask point editor drag state. kind 0 = anchor, 1 = tangent handle.
+    int morphDragNode = 0;
+    int morphDragPoint = -1;
+    int morphDragKind = 0;
+    int morphSelectedNode = 0;
+    int morphSelectedPoint = -1;
     // Vertical scroll of the timeline's automation lanes when they do not all fit.
     float timelineScroll = 0.0f;
     // Video frame the Self Reference capture was last taken for, so the mirror

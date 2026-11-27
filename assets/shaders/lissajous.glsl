@@ -1,4 +1,11 @@
 // Lissajous figures: two oscillators driven by band energies.
+// @pf-ports v1
+// @pf-port {"name":"Audio analysis","type":"analysis","binding":"analysis"}
+// @pf-port {"name":"Frequency A","type":"scalar","binding":"uUser[0]","min":0,"max":1,"default":0.15,"step":0.01}
+// @pf-port {"name":"Frequency B","type":"scalar","binding":"uUser[1]","min":0,"max":1,"default":0.3,"step":0.01}
+// @pf-port {"name":"Phase","type":"scalar","binding":"uUser[2]","min":-1,"max":1,"default":0,"step":0.01}
+// @pf-port {"name":"Colour A","type":"color","binding":"uColorA"}
+// @pf-port {"name":"Colour B","type":"color","binding":"uColorB"}
 
 void main() {
     vec2 uv = (pfUv() - 0.5) * vec2(uResolution.x / uResolution.y, 1.0);

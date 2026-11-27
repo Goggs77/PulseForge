@@ -47,8 +47,8 @@ public:
     void removeLinksTouching(int nodeId);
     const Link *findInputLink(int toNode, int toPort) const;
     // Rebuilds a node's incoming link indices after a dynamic port schema change
-    // by matching the previous port names. Links to removed inputs are dropped.
-    void remapInputLinks(int toNode, const std::vector<std::string> &previousPortNames);
+    // by matching stable identities. Links to removed inputs are dropped.
+    void remapInputLinks(int toNode, const std::vector<PortDesc> &previousPorts);
 
     // Topological order of enabled nodes; empty when the graph has a cycle.
     bool topologicalOrder(std::vector<int> &order, std::string *error = nullptr) const;

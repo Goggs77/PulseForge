@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "core/MorphMask.h"
 #include "dsp/Analysis.h"
 #include "dsp/Dynamics.h"
 #include "render/Geometry.h"
@@ -1865,39 +1866,50 @@ void evalShader(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     ShaderVectorUniforms vectors;
     Color colorA = node.pcolor("colorA");
     Color colorB = node.pcolor("colorB");
+    Color colorC = node.pcolor("colorC");
     const AnalysisData *analysis = nullptr;
     float beat = 0.0f;
     Texture2D prev{};
     Texture2D input2{};
     for (size_t port = 0; port < ports.size() && port < in.size(); ++port) {
-        const std::string &name = ports[port].name;
-        if (port == 0 && in[port].image) {
+        const std::string &binding = ports[port].identity();
+        if (binding == "uPrev" && in[port].image) {
             prev = in[port].image->texture.texture;
             continue;
         }
-        if (name == "uInput2" && in[port].image) {
+        if (binding == "uInput2" && in[port].image) {
             input2 = in[port].image->texture.texture;
-        } else if (name == "Analysis" && in[port].type == PortType::Analysis) {
+        } else if (binding == "analysis" && in[port].type == PortType::Analysis) {
             analysis = in[port].analysis.get();
-        } else if (name == "Beat" && in[port].type == PortType::Scalar) {
-            beat = in[port].scalar;
-        } else if (name.rfind("uUser[", 0) == 0 && in[port].type == PortType::Scalar) {
-            const int slot = std::atoi(name.c_str() + 6);
-            if (slot >= 0 && slot < 8) user[slot] = in[port].scalar;
-        } else if (name == "uColorA" && in[port].type == PortType::Color) {
+        } else if (binding == "uBeat") {
+            const std::string key = Registry::shaderPortParamKey(binding);
+            beat = isScalarLikePort(in[port].type) ? in[port].scalar
+                                                   : node.pfloat(key, 0.0f);
+            node.publishEffective(key, beat);
+        } else if (binding.rfind("uUser[", 0) == 0) {
+            const int slot = std::atoi(binding.c_str() + 6);
+            if (slot >= 0 && slot < 8) {
+                const std::string key = Registry::shaderPortParamKey(binding);
+                user[slot] = isScalarLikePort(in[port].type) ? in[port].scalar
+                                                             : node.pfloat(key, 0.0f);
+                node.publishEffective(key, user[slot]);
+            }
+        } else if (binding == "uColorA" && in[port].type == PortType::Color) {
             colorA = in[port].color;
-        } else if (name == "uColorB" && in[port].type == PortType::Color) {
+        } else if (binding == "uColorB" && in[port].type == PortType::Color) {
             colorB = in[port].color;
-        } else if (name == "uVector2" && in[port].type == PortType::Vec2) {
+        } else if (binding == "uColorC" && in[port].type == PortType::Color) {
+            colorC = in[port].color;
+        } else if (binding == "uVector2" && in[port].type == PortType::Vec2) {
             vectors.vec2 = in[port].vec2;
             vectors.useVec2 = true;
-        } else if (name == "uVector3" && in[port].type == PortType::Vec3) {
+        } else if (binding == "uVector3" && in[port].type == PortType::Vec3) {
             vectors.vec3 = in[port].vec3;
             vectors.useVec3 = true;
-        } else if (name == "uVector4" && in[port].type == PortType::Vec4) {
+        } else if (binding == "uVector4" && in[port].type == PortType::Vec4) {
             vectors.vec4 = in[port].vec4;
             vectors.useVec4 = true;
-        } else if (name == "uMatrix" && in[port].type == PortType::Matrix) {
+        } else if (binding == "uMatrix" && in[port].type == PortType::Matrix) {
             vectors.matrix = in[port].matrix;
             vectors.useMatrix = true;
         }
@@ -1906,10 +1918,6 @@ void evalShader(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     float scale = std::clamp(node.pfloat("scale", 1.0f), 0.15f, 4.0f);
     const int width = std::max(2, static_cast<int>(ctx.width * scale));
     const int height = std::max(2, static_cast<int>(ctx.height * scale));
-    const float feedbackAmount =
-        node.pbool("useFeedback", false) ? std::clamp(node.pfloat("feedback", 0.6f), 0.0f, 0.98f)
-                                         : 0.0f;
-    (void)feedbackAmount;  // the shader reads uFeedback and decides the mix itself
     Texture2D feedback{};
     ImageBufferPtr feedbackTarget;
     if (node.pbool("useFeedback", false)) {
@@ -1925,7 +1933,7 @@ void evalShader(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     }
     ctx.renderer->beginTarget(target, true, Color{0, 0, 0, 255});
     ctx.renderer->drawShaderPass(shader, ctx, prev, input2, feedback, user, 8, colorA, colorB,
-                                 vectors, analysis, beat);
+                                 vectors, analysis, beat, colorC);
     ctx.renderer->endTarget();
     if (feedbackTarget) {
         ctx.renderer->beginTarget(feedbackTarget, false, BLANK);
@@ -1933,6 +1941,95 @@ void evalShader(Node &node, EvalContext &ctx, const std::vector<Value> &in,
         ctx.renderer->endTarget();
     }
     out[0] = Value::makeImage(target);
+}
+
+// Morph Mask: a closed cubic boundary is convexified and tessellated on the CPU,
+// rasterised as GPU geometry, then optionally passed through a separable blur.
+void evalMorphMask(Node &node, EvalContext &ctx, const std::vector<Value> &in,
+                   std::vector<Value> &out) {
+    if (!ctx.renderer || !ctx.shaders) return;
+    const Param *region = node.find("region");
+    if (!region || region->regionPoints.size() < 3) {
+        node.status = "region needs at least three points";
+        return;
+    }
+    const float convexity = std::clamp(scalarOrParam(node, in, 0, "conv", 0.0f), 0.0f, 1.0f);
+    const float scale = std::clamp(scalarOrParam(node, in, 1, "scale", 1.0f), 0.0f, 5.0f);
+    const float smoothness =
+        std::clamp(scalarOrParam(node, in, 2, "smoothness", 0.0f), 0.0f, 1.0f);
+    const float interpolation =
+        std::clamp(scalarOrParam(node, in, 3, "interpolation", 0.07f), 0.0f, 1.0f);
+    const float boundaryThickness =
+        std::clamp(scalarOrParam(node, in, 4, "boundaryThickness", 3.0f), 0.0f, 32.0f);
+    const float blur = std::clamp(scalarOrParam(node, in, 5, "blur", 0.0f), 0.0f, 64.0f);
+    node.publishEffective("conv", convexity);
+    node.publishEffective("scale", scale);
+    node.publishEffective("smoothness", smoothness);
+    node.publishEffective("interpolation", interpolation);
+    node.publishEffective("boundaryThickness", boundaryThickness);
+    node.publishEffective("blur", blur);
+    const int centreMode = node.pint("centreMode", 0);
+    const MorphMaskGeometry geometry =
+        evaluateMorphMask(*region, convexity, scale, smoothness, interpolation, centreMode);
+    if (geometry.boundary.size() < 3) {
+        node.status = "region produced no boundary";
+        return;
+    }
+
+    Shader *compositeShader = ctx.shaders->builtin("morph_mask_composite");
+    if (!compositeShader) {
+        node.status = ctx.shaders->lastError();
+        return;
+    }
+    ImageBufferPtr coverage = ctx.renderer->morphMaskCoverageTarget(ctx.width, ctx.height);
+    ImageBufferPtr shape = ctx.renderer->acquire(ctx.width, ctx.height);
+    if (!coverage || !shape) {
+        node.status = "out of render targets";
+        return;
+    }
+    const Color interior = node.pcolor("interior");
+    const Color exterior = node.pcolor("exterior");
+    const Color boundary = node.pcolor("boundaryColor");
+    ctx.renderer->beginTarget(coverage, true, Color{0, 0, 0, 255});
+    ctx.renderer->drawMorphMaskCoverage(geometry.boundary);
+    ctx.renderer->endTarget();
+    ctx.renderer->beginTarget(shape, true, Color{0, 0, 0, 255});
+    ctx.renderer->drawShaderPass(compositeShader, ctx, coverage->texture.texture, Texture2D{},
+                                 Texture2D{}, nullptr, 0, interior, exterior);
+    ctx.renderer->drawMorphMaskBoundary(geometry.boundary, boundary, boundaryThickness,
+                                        node.pbool("boundaryEnabled", true));
+    ctx.renderer->endTarget();
+
+    if (blur <= 0.01f) {
+        node.status.clear();
+        out[0] = Value::makeImage(shape);
+        return;
+    }
+    Shader *blurShader = ctx.shaders->builtin("morph_mask_blur");
+    if (!blurShader) {
+        node.status = ctx.shaders->lastError();
+        out[0] = Value::makeImage(shape);
+        return;
+    }
+    ImageBufferPtr horizontal = ctx.renderer->acquire(ctx.width, ctx.height);
+    ImageBufferPtr blurred = ctx.renderer->acquire(ctx.width, ctx.height);
+    if (!horizontal || !blurred) {
+        node.status = "out of render targets";
+        out[0] = Value::makeImage(shape);
+        return;
+    }
+    const float horizontalValues[] = {blur, 0.0f};
+    ctx.renderer->beginTarget(horizontal, true, Color{0, 0, 0, 255});
+    ctx.renderer->drawShaderPass(blurShader, ctx, shape->texture.texture, Texture2D{},
+                                 Texture2D{}, horizontalValues, 2, WHITE, WHITE);
+    ctx.renderer->endTarget();
+    const float verticalValues[] = {blur, 1.0f};
+    ctx.renderer->beginTarget(blurred, true, Color{0, 0, 0, 255});
+    ctx.renderer->drawShaderPass(blurShader, ctx, horizontal->texture.texture, Texture2D{},
+                                 Texture2D{}, verticalValues, 2, WHITE, WHITE);
+    ctx.renderer->endTarget();
+    node.status.clear();
+    out[0] = Value::makeImage(blurred);
 }
 
 void evalBlend(Node &node, EvalContext &ctx, const std::vector<Value> &in, std::vector<Value> &out) {
@@ -2310,11 +2407,80 @@ Param colorParam(const char *key, const char *label, unsigned int hex, const std
     return makeColorParam(key, label, palette::fromHex(hex), group);
 }
 
-std::vector<Param> shaderScalarPorts(std::vector<PortDesc> &inputs) {
-    for (int i = 0; i < 8; ++i) {
-        inputs.push_back(PortDesc{"u" + std::to_string(i), PortType::Scalar, "uniform"});
+Color shaderPortColor(const std::string &binding) {
+    if (binding == "uColorA") return palette::fromHex(0x3A6BFF);
+    if (binding == "uColorB") return palette::fromHex(0xFF4FA3);
+    if (binding == "uColorC") return palette::fromHex(0x58E7FF);
+    return WHITE;
+}
+
+Color shaderColorDefault(const ShaderInput &input, Color fallback) {
+    if (input.colorDefault.size() != 7 && input.colorDefault.size() != 9) return fallback;
+    auto nibble = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return 0;
+    };
+    unsigned char channels[4] = {0, 0, 0, 255};
+    const size_t count = input.colorDefault.size() == 9 ? 4 : 3;
+    for (size_t i = 0; i < count; ++i) {
+        channels[i] = static_cast<unsigned char>(
+            nibble(input.colorDefault[1 + i * 2]) * 16 +
+            nibble(input.colorDefault[2 + i * 2]));
     }
-    return {};
+    return Color{channels[0], channels[1], channels[2], channels[3]};
+}
+
+Param shaderPortParam(const ShaderInput &input) {
+    const std::string key = Registry::shaderPortParamKey(input.uniform);
+    if (input.type == PortType::Color) {
+        return makeColorParam(key, input.name,
+                              shaderColorDefault(input, shaderPortColor(input.uniform)), "Ports");
+    }
+    return makeParam(key, input.name, input.defaultValue, input.minValue, input.maxValue,
+                     input.step, "Ports");
+}
+
+void copyParamValue(const Param &source, Param *destination) {
+    if (!destination) return;
+    destination->value = source.value;
+    destination->boolean = source.boolean;
+    destination->color = source.color;
+    destination->text = source.text;
+    destination->keys = source.keys;
+    destination->values = source.values;
+    destination->matrixSize = source.matrixSize;
+    destination->regionPoints = source.regionPoints;
+    destination->regionTangents = source.regionTangents;
+}
+
+bool shaderPortHasParam(const ShaderInput &input) {
+    return input.type == PortType::Scalar || input.type == PortType::Color;
+}
+
+void rebuildShaderParams(Node &node, const std::vector<ShaderInput> &inputs) {
+    std::vector<Param> previous = std::move(node.params);
+    std::vector<Param> next = node.def ? node.def->params : std::vector<Param>{};
+    auto preserve = [&](Param *param) {
+        if (!param) return;
+        for (const Param &old : previous) {
+            if (old.key != param->key) continue;
+            copyParamValue(old, param);
+            break;
+        }
+    };
+    for (Param &param : next) preserve(&param);
+    for (const ShaderInput &input : inputs) {
+        if (!shaderPortHasParam(input)) continue;
+        Param param = shaderPortParam(input);
+        preserve(&param);
+        if (param.kind == ParamKind::Float) {
+            param.value = std::clamp(param.value, param.minValue, param.maxValue);
+        }
+        next.push_back(std::move(param));
+    }
+    node.params = std::move(next);
 }
 
 }  // namespace
@@ -2349,24 +2515,36 @@ std::string Registry::modernKindFor(const std::string &kind) {
     return kind;
 }
 
+std::string Registry::shaderPortParamKey(const std::string &binding) {
+    // Keep stable project keys for the built-in colour controls.
+    if (binding == "uColorA") return "colorA";
+    if (binding == "uColorB") return "colorB";
+    if (binding == "uColorC") return "colorC";
+    return binding;
+}
+
 bool Registry::applyShaderPorts(Node &node, const ShaderLibrary &shaders, std::string *error) {
     if (node.kind != "render.shader") return false;
     const std::string file = node.pstr("shader");
     if (file.empty()) {
         node.clearInputPorts();  // the definition default: a single uPrev image
+        rebuildShaderParams(node, {});
+        node.setBool("useFeedback", false);
         return true;
     }
     std::vector<ShaderInput> inputs;
-    if (!shaders.describeInputs(file, &inputs, error)) {
+    bool usesFeedback = false;
+    if (!shaders.describeInputs(file, &inputs, error, &usesFeedback)) {
         return false;
     }
     std::vector<PortDesc> ports;
     ports.reserve(inputs.size());
     for (const ShaderInput &input : inputs) {
-        ports.push_back(PortDesc{input.name, input.type, input.uniform});
+        ports.push_back(PortDesc{input.name, input.type, input.uniform, input.uniform});
     }
-    if (ports.empty()) ports.push_back(PortDesc{"uPrev", PortType::Image, "uPrev"});
     node.setInputPorts(std::move(ports));
+    rebuildShaderParams(node, inputs);
+    node.setBool("useFeedback", usesFeedback);
     return true;
 }
 
@@ -2619,8 +2797,8 @@ void Registry::registerBuiltins() {
             makeParam("limiterAttack", "Attack (ms)", 1.0f, 0.1f, 100.0f, 0.1f, "Limiter");
         Param limiterRelease =
             makeParam("limiterRelease", "Release (ms)", 80.0f, 5.0f, 1000.0f, 1.0f, "Limiter");
-        preGain.valueFormat = "%.1f dB";
-        postGain.valueFormat = "%.1f dB";
+        preGain.valueFormat = "%.1f";
+        postGain.valueFormat = "%.1f";
         threshold.valueFormat = "%.1f dBFS";
         ratio.valueFormat = "%.1f : 1";
         attack.valueFormat = "%.1f ms";
@@ -3171,17 +3349,14 @@ void Registry::registerBuiltins() {
         def.category = "Render";
         def.label = "Shader";
         def.description =
-            "Applies a .glsl fragment shader to the incoming Image. The input ports follow "
-            "the uniforms the file actually uses: uPrev, uInput2, uUser[0..7], uColorA/B, "
-            "uVector2/3/4 and uMatrix. The PulseForge preamble is prepended automatically.";
-        def.inputs = {PortDesc{"uPrev", PortType::Image, "upstream image"}};
+            "Applies a .glsl fragment shader. Its @pf-port comments declare the exposed "
+            "ports; legacy shaders derive them from the uniforms they use.";
+        def.inputs = {PortDesc{"uPrev", PortType::Image, "upstream image", "uPrev"}};
         def.outputs = {PortDesc{"Image", PortType::Image}};
         def.params = {
             makeFileParam("shader", "Shader file", "", ".glsl", "Shader"),
-            colorParam("colorA", "Colour A", 0x3A6BFF, "Look"),
-            colorParam("colorB", "Colour B", 0xFF4FA3, "Look"),
-            makeParam("scale", "Resolution scale", 1.0f, 0.15f, 2.0f, 0.05f, "Look"),
-            makeBoolParam("useFeedback", "Feedback", false, "Look"),
+            makeParam("scale", "Resolution scale", 1.0f, 0.15f, 2.0f, 0.05f, "Internal"),
+            makeBoolParam("useFeedback", "Feedback", false, "Internal"),
         };
         def.evaluate = evalShader;
         add(std::move(def));
@@ -3201,10 +3376,47 @@ void Registry::registerBuiltins() {
             makeEnumParam("mode", "Mode",
                           {"Cross fade", "Add", "Screen", "Multiply", "Difference", "Overlay",
                            "Min", "Max"},
-                          1, "Blend"),
+                          5, "Blend"),
             makeParam("opacity", "Opacity", 1.0f, 0.0f, 1.0f, 0.01f, "Blend"),
         };
         def.evaluate = evalBlend;
+        add(std::move(def));
+    }
+    {
+        NodeDef def;
+        def.kind = "render.morph_mask";
+        def.category = "Render";
+        def.label = "Morph Mask";
+        def.description =
+            "Generates an Image from a closed point/tangent region. Convexity, scale, boundary "
+            "smoothness and interpolation resolution reshape the contour; colours, thickness "
+            "and blur control the rendered mask.";
+        def.inputs = {
+            PortDesc{"Convex S", PortType::Scalar, "unconnected: Convex S value"},
+            PortDesc{"Scale", PortType::Scalar, "unconnected: Scale value"},
+            PortDesc{"Smoothen S", PortType::Scalar, "unconnected: Smoothen S value"},
+            PortDesc{"Interpolation", PortType::Scalar, "unconnected: interpolation value"},
+            PortDesc{"Boundary thickness", PortType::Scalar, "unconnected: thickness value"},
+            PortDesc{"Blur", PortType::Scalar, "unconnected: blur value"},
+        };
+        def.outputs = {PortDesc{"Image", PortType::Image}};
+        def.params = {
+            makeMorphMaskParam("region", "Region", "Shape"),
+            makeParam("conv", "Convex S", 0.0f, 0.0f, 1.0f, 0.01f, "Morph"),
+            makeParam("scale", "Scale", 1.0f, 0.0f, 5.0f, 0.01f, "Morph"),
+            makeParam("smoothness", "Smoothen S", 0.0f, 0.0f, 1.0f, 0.01f, "Morph"),
+            makeParam("interpolation", "Interpolation smoothness", 0.07f, 0.0f, 1.0f, 0.01f,
+                      "Morph"),
+            makeEnumParam("centreMode", "Scale centre", {"Geometry", "Screen"}, 0, "Morph"),
+            colorParam("interior", "Interior", 0xFFFFFF, "Colours"),
+            colorParam("exterior", "Exterior", 0x000000, "Colours"),
+            colorParam("boundaryColor", "Boundary", 0xFF3B30, "Colours"),
+            makeBoolParam("boundaryEnabled", "Draw boundary", true, "Boundary"),
+            makeParam("boundaryThickness", "Boundary thickness (px)", 3.0f, 0.0f, 32.0f, 0.5f,
+                      "Boundary"),
+            makeParam("blur", "Blur (px)", 0.0f, 0.0f, 64.0f, 0.5f, "Post effect"),
+        };
+        def.evaluate = evalMorphMask;
         add(std::move(def));
     }
     {

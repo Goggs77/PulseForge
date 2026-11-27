@@ -255,6 +255,7 @@ enum class ParamKind : int {
     Wave,    // LFO shape selector
     Band,    // frequency band selector
     Matrix,  // NxN numeric grid edited as input boxes
+    Region,  // closed 2D point/tangent path edited on a canvas
 };
 
 struct Param {
@@ -285,6 +286,8 @@ struct Param {
     std::vector<Keyframe> keys;          // Curve
     std::vector<float> values;           // Matrix grid (row major, 16 entries)
     int matrixSize = 4;                  // active NxN sub-grid for Matrix params
+    std::vector<Vector2> regionPoints;    // Region anchors
+    std::vector<Vector2> regionTangents;  // per-anchor tangent vectors
     std::string hint;                    // File extension filter, e.g. ".glsl"
     // Text parameters edited in a multi-line box that keeps real line breaks
     // (the Sticky Note's text).

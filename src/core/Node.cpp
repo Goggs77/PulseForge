@@ -86,10 +86,14 @@ void Node::ensureParams(const NodeDef &definition) {
             const bool boolean = existing->boolean;
             const Color color = existing->color;
             const float value = existing->value;
+            const std::vector<Vector2> regionPoints = existing->regionPoints;
+            const std::vector<Vector2> regionTangents = existing->regionTangents;
             copy.value = value;
             copy.boolean = boolean;
             copy.color = color;
             copy.text = text;
+            copy.regionPoints = regionPoints;
+            copy.regionTangents = regionTangents;
             if (!keys.empty() || defaults.kind == ParamKind::Curve) copy.keys = keys;
         }
         merged.push_back(std::move(copy));

@@ -1,4 +1,9 @@
 // Caustic water on top of the upstream image.
+// @pf-ports v1
+// @pf-port {"name":"Image","type":"image","binding":"uPrev"}
+// @pf-port {"name":"Audio analysis","type":"analysis","binding":"analysis"}
+// @pf-port {"name":"Deep water","type":"color","binding":"uColorA"}
+// @pf-port {"name":"Highlights","type":"color","binding":"uColorB"}
 
 void main() {
     vec2 uv = pfUv();

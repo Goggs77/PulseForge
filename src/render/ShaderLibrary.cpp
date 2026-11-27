@@ -1,12 +1,16 @@
 #include "render/ShaderLibrary.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <regex>
 #include <sstream>
 #include <sys/stat.h>
+
+#include "core/Json.h"
 
 namespace pf {
 
@@ -64,6 +68,7 @@ uniform float uBeat;
 uniform float uUser[8];        // scalar inputs, in port order
 uniform vec4  uColorA;
 uniform vec4  uColorB;
+uniform vec4  uColorC;
 uniform vec2  uVector2;        // Vector2 port
 uniform vec3  uVector3;        // Vector3 port
 uniform vec4  uVector4;        // Vector4 port
@@ -381,10 +386,42 @@ void main() {
     else if (mode == 2) o = 1.0 - (1.0 - a.rgb)*(1.0 - b.rgb*op);
     else if (mode == 3) o = a.rgb*(1.0 - op + b.rgb*op);
     else if (mode == 4) o = abs(a.rgb - b.rgb*op);
-    else if (mode == 5) o = mix(a.rgb, 2.0*a.rgb*b.rgb, op);
-    else if (mode == 6) o = min(a.rgb, b.rgb);
-    else o = max(a.rgb, b.rgb);
+    else if (mode == 5) {
+        vec3 overlay = mix(2.0*a.rgb*b.rgb,
+                           1.0 - 2.0*(1.0 - a.rgb)*(1.0 - b.rgb),
+                           step(vec3(0.5), a.rgb));
+        o = mix(a.rgb, overlay, op);
+    }
+    else if (mode == 6) o = mix(a.rgb, min(a.rgb, b.rgb), op);
+    else o = mix(a.rgb, max(a.rgb, b.rgb), op);
     finalColor = vec4(o, 1.0);
+}
+)"},
+    {"morph_mask_blur", R"(
+void main() {
+    vec2 uv = pfUv();
+    float radius = clamp(uUser[0], 0.0, 64.0);
+    if (radius < 0.01) {
+        finalColor = vec4(pfPrev(uv).rgb, 1.0);
+        return;
+    }
+    vec2 direction = uUser[1] >= 0.5 ? vec2(0.0, uTexel.y) : vec2(uTexel.x, 0.0);
+    float sigma = max(0.5, radius/3.0);
+    vec3 sum = pfPrev(uv).rgb;
+    float weight = 1.0;
+    for (int i = 1; i <= 8; ++i) {
+        float offset = radius*float(i)/8.0;
+        float w = exp(-0.5*offset*offset/(sigma*sigma));
+        sum += (pfPrev(uv + direction*offset).rgb + pfPrev(uv - direction*offset).rgb)*w;
+        weight += 2.0*w;
+    }
+    finalColor = vec4(sum/weight, 1.0);
+}
+)"},
+    {"morph_mask_composite", R"(
+void main() {
+    float coverage = step(0.5, pfPrev(pfUv()).r);
+    finalColor = vec4(mix(uColorB.rgb, uColorA.rgb, coverage), 1.0);
 }
 )"},
     {"postfx", R"(
@@ -473,10 +510,11 @@ std::vector<std::string> ShaderLibrary::builtinNames() {
 std::vector<std::string> ShaderLibrary::effectNames() {
     std::vector<std::string> names;
     for (const auto &entry : kBuiltins) {
-        // The last entries are the composite helpers other blocks call directly
-        // (blend, postfx) plus the Transform block's affine pass.
+        // Composite helpers other blocks call directly are not Spectrum presets.
         if (std::strcmp(entry.name, "blend") == 0 || std::strcmp(entry.name, "postfx") == 0 ||
-            std::strcmp(entry.name, "transform") == 0) {
+            std::strcmp(entry.name, "transform") == 0 ||
+            std::strcmp(entry.name, "morph_mask_blur") == 0 ||
+            std::strcmp(entry.name, "morph_mask_composite") == 0) {
             continue;
         }
         names.emplace_back(entry.name);
@@ -484,10 +522,9 @@ std::vector<std::string> ShaderLibrary::effectNames() {
     return names;
 }
 
-std::vector<ShaderInput> ShaderLibrary::scanInputs(const std::string &source) {
-    std::vector<ShaderInput> inputs;
-    // Inspect executable source rather than comments or long identifier
-    // substrings. A commented mention must not fabricate a graph port.
+namespace {
+
+std::string executableShaderSource(const std::string &source) {
     std::string code;
     code.reserve(source.size());
     bool lineComment = false;
@@ -541,11 +578,204 @@ std::vector<ShaderInput> ShaderLibrary::scanInputs(const std::string &source) {
         }
         code.push_back(c);
     }
-    auto uses = [&](const char *token) {
-        const std::string pattern =
-            std::string("(^|[^A-Za-z0-9_])") + token + "($|[^A-Za-z0-9_])";
-        return std::regex_search(code, std::regex(pattern));
-    };
+    return code;
+}
+
+bool usesShaderToken(const std::string &code, const char *token) {
+    const std::string pattern =
+        std::string("(^|[^A-Za-z0-9_])") + token + "($|[^A-Za-z0-9_])";
+    return std::regex_search(code, std::regex(pattern));
+}
+
+std::string trimCopy(const std::string &text) {
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const size_t last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+bool validHexColor(const std::string &text) {
+    if ((text.size() != 7 && text.size() != 9) || text[0] != '#') return false;
+    for (size_t i = 1; i < text.size(); ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(text[i]))) return false;
+    }
+    return true;
+}
+
+bool parseMetadataType(const std::string &name, PortType *type) {
+    if (name == "image") *type = PortType::Image;
+    else if (name == "analysis") *type = PortType::Analysis;
+    else if (name == "scalar") *type = PortType::Scalar;
+    else if (name == "color") *type = PortType::Color;
+    else if (name == "vec2") *type = PortType::Vec2;
+    else if (name == "vec3") *type = PortType::Vec3;
+    else if (name == "vec4") *type = PortType::Vec4;
+    else if (name == "matrix") *type = PortType::Matrix;
+    else return false;
+    return true;
+}
+
+bool validShaderBinding(PortType type, const std::string &binding) {
+    switch (type) {
+        case PortType::Image: return binding == "uPrev" || binding == "uInput2";
+        case PortType::Analysis: return binding == "analysis";
+        case PortType::Scalar:
+            return binding == "uBeat" ||
+                   std::regex_match(binding, std::regex(R"(uUser\[[0-7]\])"));
+        case PortType::Color:
+            return binding == "uColorA" || binding == "uColorB" || binding == "uColorC";
+        case PortType::Vec2: return binding == "uVector2";
+        case PortType::Vec3: return binding == "uVector3";
+        case PortType::Vec4: return binding == "uVector4";
+        case PortType::Matrix: return binding == "uMatrix";
+        default: return false;
+    }
+}
+
+enum class PortMetadataResult { Absent, Valid, Invalid };
+
+bool metadataError(std::string *error, const std::string &message) {
+    if (error) *error = message;
+    return false;
+}
+
+bool parseScalarMetadata(const json::Value &object, int lineNumber, ShaderInput *input,
+                         std::string *error) {
+    if (!object.has("min") || !object.has("max") || !object["min"].isNumber() ||
+        !object["max"].isNumber()) {
+        return metadataError(error, "Scalar Shader port needs numeric min/max on line " +
+                                        std::to_string(lineNumber));
+    }
+    input->minValue = object["min"].asFloat();
+    input->maxValue = object["max"].asFloat();
+    if (!std::isfinite(input->minValue) || !std::isfinite(input->maxValue) ||
+        input->minValue >= input->maxValue) {
+        return metadataError(error, "Scalar Shader port has an invalid range on line " +
+                                        std::to_string(lineNumber));
+    }
+    input->hasRange = true;
+    if (object.has("default") && !object["default"].isNumber()) {
+        return metadataError(error, "Scalar Shader port has a non-numeric default on line " +
+                                        std::to_string(lineNumber));
+    }
+    input->defaultValue =
+        object.has("default") ? object["default"].asFloat(input->minValue) : 0.0f;
+    input->defaultValue = std::clamp(input->defaultValue, input->minValue, input->maxValue);
+    if (object.has("step") && !object["step"].isNumber()) {
+        return metadataError(error, "Scalar Shader port has a non-numeric step on line " +
+                                        std::to_string(lineNumber));
+    }
+    input->step = object.has("step") ? object["step"].asFloat(0.0f) : 0.0f;
+    if (!std::isfinite(input->step) || input->step < 0.0f) {
+        return metadataError(error, "Scalar Shader port has an invalid step on line " +
+                                        std::to_string(lineNumber));
+    }
+    return true;
+}
+
+bool parsePortDirective(const std::string &payload, int lineNumber, ShaderInput *input,
+                        std::string *error) {
+    json::Value object;
+    std::string parseError;
+    if (!json::parse(payload, object, &parseError) || !object.isObject()) {
+        return metadataError(error, "bad @pf-port JSON on line " + std::to_string(lineNumber) +
+                                        (parseError.empty() ? std::string() : ": " + parseError));
+    }
+    input->name = trimCopy(object["name"].asString());
+    input->uniform = trimCopy(object["binding"].asString());
+    const std::string typeName = trimCopy(object["type"].asString());
+    if (input->name.empty() || input->uniform.empty() ||
+        !parseMetadataType(typeName, &input->type) ||
+        !validShaderBinding(input->type, input->uniform)) {
+        return metadataError(error, "invalid @pf-port fields on line " +
+                                        std::to_string(lineNumber));
+    }
+    if (input->type == PortType::Scalar) {
+        return parseScalarMetadata(object, lineNumber, input, error);
+    }
+    if (input->type == PortType::Color && object.has("default")) {
+        if (!object["default"].isString() ||
+            !validHexColor(object["default"].asString())) {
+            return metadataError(error, "Colour Shader port has an invalid default on line " +
+                                            std::to_string(lineNumber));
+        }
+        input->colorDefault = object["default"].asString();
+    }
+    return true;
+}
+
+PortMetadataResult parsePortMetadata(const std::string &source, std::vector<ShaderInput> *inputs,
+                                     std::string *error) {
+    if (inputs) inputs->clear();
+    bool marker = false;
+    bool portDirective = false;
+    std::vector<std::string> bindings;
+    std::vector<std::string> names;
+    std::istringstream lines(source);
+    std::string line;
+    int lineNumber = 0;
+    while (std::getline(lines, line)) {
+        ++lineNumber;
+        const std::string trimmed = trimCopy(line);
+        if (trimmed.rfind("//", 0) != 0) continue;
+        const std::string body = trimCopy(trimmed.substr(2));
+        if (body == "@pf-ports" || body == "@pf-ports v1") {
+            if (marker) {
+                metadataError(error, "duplicate @pf-ports marker");
+                return PortMetadataResult::Invalid;
+            }
+            marker = true;
+            continue;
+        }
+        if (body.rfind("@pf-ports", 0) == 0) {
+            metadataError(error, "unsupported @pf-ports version");
+            return PortMetadataResult::Invalid;
+        }
+        if (body.rfind("@pf-port", 0) != 0) continue;
+        portDirective = true;
+        if (body.size() <= 8 || body[8] != ' ') {
+            metadataError(error, "malformed @pf-port directive on line " +
+                                      std::to_string(lineNumber));
+            return PortMetadataResult::Invalid;
+        }
+        ShaderInput input;
+        if (!parsePortDirective(trimCopy(body.substr(8)), lineNumber, &input, error)) {
+            return PortMetadataResult::Invalid;
+        }
+        if (std::find(bindings.begin(), bindings.end(), input.uniform) != bindings.end() ||
+            std::find(names.begin(), names.end(), input.name) != names.end()) {
+            metadataError(error, "duplicate Shader port on line " + std::to_string(lineNumber));
+            return PortMetadataResult::Invalid;
+        }
+        bindings.push_back(input.uniform);
+        names.push_back(input.name);
+        if (inputs) inputs->push_back(std::move(input));
+    }
+    if (!marker && !portDirective) return PortMetadataResult::Absent;
+    if (!marker) {
+        metadataError(error, "@pf-port directives require an @pf-ports v1 marker");
+        return PortMetadataResult::Invalid;
+    }
+    return PortMetadataResult::Valid;
+}
+
+ShaderInput legacyInput(const std::string &name, const std::string &binding, PortType type) {
+    ShaderInput input;
+    input.name = name;
+    input.uniform = binding;
+    input.type = type;
+    if (type == PortType::Scalar) input.hasRange = true;
+    return input;
+}
+
+}  // namespace
+
+std::vector<ShaderInput> ShaderLibrary::scanInputs(const std::string &source) {
+    std::vector<ShaderInput> inputs;
+    // Inspect executable source rather than comments or long identifier
+    // substrings. A commented mention must not fabricate a graph port.
+    const std::string code = executableShaderSource(source);
+    auto uses = [&](const char *token) { return usesShaderToken(code, token); };
 
     // Scalar slots keep their uUser[i] numbering so links survive a shader swap.
     std::vector<int> userSlots;
@@ -560,24 +790,26 @@ std::vector<ShaderInput> ShaderLibrary::scanInputs(const std::string &source) {
     }
     std::sort(userSlots.begin(), userSlots.end());
 
-    inputs.push_back(ShaderInput{"uPrev", "uPrev", PortType::Image});
+    inputs.push_back(legacyInput("uPrev", "uPrev", PortType::Image));
     const bool usesAnalysis =
         uses("uSpectrum") || uses("uWaveform") || uses("pfSpectrum") ||
         uses("pfSpectrumBand") || uses("pfWave") || uses("uBass") || uses("uMid") ||
-        uses("uTreble") || uses("uLevel") || uses("uOnset") || uses("uBeat");
-    if (usesAnalysis) inputs.push_back(ShaderInput{"Analysis", "", PortType::Analysis});
-    if (uses("uBeat")) inputs.push_back(ShaderInput{"Beat", "", PortType::Scalar});
-    if (uses("uInput2")) inputs.push_back(ShaderInput{"uInput2", "uInput2", PortType::Image});
+        uses("uTreble") || uses("uLevel") || uses("uOnset");
+    if (usesAnalysis) inputs.push_back(legacyInput("Analysis", "analysis", PortType::Analysis));
+    if (uses("uBeat")) inputs.push_back(legacyInput("Beat", "uBeat", PortType::Scalar));
+    if (uses("uInput2") || uses("pfInput2")) {
+        inputs.push_back(legacyInput("uInput2", "uInput2", PortType::Image));
+    }
     for (int index : userSlots) {
         const std::string label = "uUser[" + std::to_string(index) + "]";
-        inputs.push_back(ShaderInput{label, label, PortType::Scalar});
+        inputs.push_back(legacyInput(label, label, PortType::Scalar));
     }
-    if (uses("uColorA")) inputs.push_back(ShaderInput{"uColorA", "uColorA", PortType::Color});
-    if (uses("uColorB")) inputs.push_back(ShaderInput{"uColorB", "uColorB", PortType::Color});
-    if (uses("uVector2")) inputs.push_back(ShaderInput{"uVector2", "uVector2", PortType::Vec2});
-    if (uses("uVector3")) inputs.push_back(ShaderInput{"uVector3", "uVector3", PortType::Vec3});
-    if (uses("uVector4")) inputs.push_back(ShaderInput{"uVector4", "uVector4", PortType::Vec4});
-    if (uses("uMatrix")) inputs.push_back(ShaderInput{"uMatrix", "uMatrix", PortType::Matrix});
+    if (uses("uColorA")) inputs.push_back(legacyInput("uColorA", "uColorA", PortType::Color));
+    if (uses("uColorB")) inputs.push_back(legacyInput("uColorB", "uColorB", PortType::Color));
+    if (uses("uVector2")) inputs.push_back(legacyInput("uVector2", "uVector2", PortType::Vec2));
+    if (uses("uVector3")) inputs.push_back(legacyInput("uVector3", "uVector3", PortType::Vec3));
+    if (uses("uVector4")) inputs.push_back(legacyInput("uVector4", "uVector4", PortType::Vec4));
+    if (uses("uMatrix")) inputs.push_back(legacyInput("uMatrix", "uMatrix", PortType::Matrix));
     return inputs;
 }
 
@@ -612,10 +844,23 @@ bool ShaderLibrary::readSource(const std::string &reference, std::string *source
 }
 
 bool ShaderLibrary::describeInputs(const std::string &reference, std::vector<ShaderInput> *inputs,
-                                   std::string *error) const {
+                                   std::string *error, bool *usesFeedback) const {
     std::string source;
     if (!readSource(reference, &source, error)) return false;
-    if (inputs) *inputs = scanInputs(source);
+    std::string metadataError;
+    const PortMetadataResult result = parsePortMetadata(source, inputs, &metadataError);
+    if (result == PortMetadataResult::Invalid) {
+        TraceLog(LOG_WARNING, "PulseForge: %s; using legacy Shader port discovery",
+                 metadataError.c_str());
+        if (inputs) *inputs = scanInputs(source);
+    } else if (result == PortMetadataResult::Absent && inputs) {
+        *inputs = scanInputs(source);
+    }
+    if (usesFeedback) {
+        const std::string code = executableShaderSource(source);
+        *usesFeedback = usesShaderToken(code, "uFeedback") ||
+                        usesShaderToken(code, "pfFeedback");
+    }
     return true;
 }
 

@@ -5,6 +5,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "core/MorphMask.h"
 #include "core/Node.h"
 #include "dsp/AudioClip.h"
 #include "render/Palette.h"
@@ -25,6 +26,7 @@ constexpr float kVisualHeightGuard = 46.0f;
 constexpr float kVisualHeightRing = 46.0f;
 constexpr float kVisualHeightFilter = 84.0f;
 constexpr float kVisualHeightCounter = 82.0f;
+constexpr float kVisualHeightMorphMask = 126.0f;
 // Sticky notes are just text: the body is sized from the wrapped line count so
 // a note is not cut off. The font is fixed (not derived from the body) so the
 // measurement and the drawing agree.
@@ -597,6 +599,47 @@ void drawModuloCounterVisual(UiState &state, const Node &node, Rectangle body, f
                  palette::withAlpha(t.textDim, 0.9f), ui::Align::Center);
 }
 
+void drawMorphMaskVisual(UiState &state, const Node &node, Rectangle body, float zoom) {
+    (void)state;
+    (void)zoom;
+    const float inset = visualInset(body);
+    const Rectangle inner{body.x + inset, body.y + inset, body.width - inset * 2.0f,
+                          body.height - inset * 2.0f};
+    drawVisualBackground(body);
+    const Param *region = node.find("region");
+    if (!region) return;
+    auto effective = [&](const char *key, float fallback) {
+        float value = fallback;
+        return node.effectiveParam(key, &value) ? value : node.pfloat(key, fallback);
+    };
+    const MorphMaskGeometry geometry =
+        evaluateMorphMask(*region, effective("conv", 0.0f), effective("scale", 1.0f),
+                          effective("smoothness", 0.0f), effective("interpolation", 0.07f),
+                          node.pint("centreMode", 0));
+    if (geometry.boundary.size() < 3) return;
+    auto toScreen = [&](Vector2 point) {
+        return Vector2{inner.x + std::clamp(point.x, 0.0f, 1.0f) * inner.width,
+                       inner.y + std::clamp(point.y, 0.0f, 1.0f) * inner.height};
+    };
+    DrawRectangleRec(inner, node.pcolor("exterior"));
+    const Vector2 centre = toScreen(geometry.centre);
+    const Color interior = node.pcolor("interior");
+    for (size_t i = 0; i < geometry.boundary.size(); ++i) {
+        DrawTriangle(centre, toScreen(geometry.boundary[i]),
+                     toScreen(geometry.boundary[(i + 1) % geometry.boundary.size()]), interior);
+    }
+    if (node.pbool("boundaryEnabled", true)) {
+        const Color boundary = node.pcolor("boundaryColor");
+        const float thickness =
+            std::clamp(node.pfloat("boundaryThickness", 3.0f) * 0.45f, 1.0f, 5.0f);
+        for (size_t i = 0; i < geometry.boundary.size(); ++i) {
+            DrawLineEx(toScreen(geometry.boundary[i]),
+                       toScreen(geometry.boundary[(i + 1) % geometry.boundary.size()]),
+                       thickness, boundary);
+        }
+    }
+}
+
 void drawRingbufferVisual(UiState &state, const Node &node, Rectangle body, float zoom) {
     (void)state;
     (void)zoom;
@@ -896,6 +939,7 @@ float nodeVisualHeight(const Node &node) {
     }
     if (node.kind == "dbg.guard") return kVisualHeightGuard;
     if (node.kind == "mod.counter") return kVisualHeightCounter;
+    if (node.kind == "render.morph_mask") return kVisualHeightMorphMask;
     if (node.kind == "mod.ringbuffer") return kVisualHeightRing;
     if (node.kind == "mod.filter") return kVisualHeightFilter;
     if (node.kind == "dsp.dynamics") return kVisualHeightDynamics;
@@ -974,6 +1018,8 @@ void drawNodeVisual(UiState &state, const Node &node, Rectangle body, Rectangle 
         drawGuardVisual(state, node, body, zoom);
     } else if (node.kind == "mod.counter") {
         drawModuloCounterVisual(state, node, body, zoom);
+    } else if (node.kind == "render.morph_mask") {
+        drawMorphMaskVisual(state, node, body, zoom);
     } else if (node.kind == "mod.ringbuffer") {
         drawRingbufferVisual(state, node, body, zoom);
     } else if (node.kind == "mod.filter") {

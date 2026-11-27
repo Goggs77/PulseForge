@@ -38,6 +38,7 @@ public:
 
     // ---- render targets -------------------------------------------------
     ImageBufferPtr acquire(int width, int height);
+    ImageBufferPtr morphMaskCoverageTarget(int width, int height);
     void recycleAll();
 
     // Previous-frame buffer for feedback effects, keyed by block id.
@@ -60,7 +61,11 @@ public:
     void drawShaderPass(Shader *shader, const EvalContext &ctx, Texture2D prev, Texture2D input2,
                         Texture2D feedback, const float *user, int userCount, Color colorA,
                         Color colorB, const ShaderVectorUniforms &vectors = ShaderVectorUniforms{},
-                        const AnalysisData *analysis = nullptr, float beat = 0.0f);
+                        const AnalysisData *analysis = nullptr, float beat = 0.0f,
+                        Color colorC = WHITE);
+    void drawMorphMaskCoverage(const std::vector<Vector2> &boundary);
+    void drawMorphMaskBoundary(const std::vector<Vector2> &boundary, Color boundaryColour,
+                               float boundaryThickness, bool boundaryEnabled);
 
     Texture2D whiteTexture() const { return white_; }
     Texture2D blackTexture() const { return black_; }
@@ -137,6 +142,7 @@ private:
         int user = -1;
         int colorA = -1;
         int colorB = -1;
+        int colorC = -1;
         int vec2 = -1;
         int vec3 = -1;
         int vec4 = -1;
@@ -156,6 +162,7 @@ private:
     unsigned long long poolTick_ = 0;
     std::unordered_map<int, ImageBufferPtr> persistent_;
     std::unordered_map<int, Picture> pictures_;
+    ImageBufferPtr morphCoverage_;
     ImageBufferPtr screenCapture_;
     std::unordered_map<std::string, Font> fonts_;
     std::string regularFontPath_;

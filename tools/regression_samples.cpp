@@ -15,7 +15,9 @@
 #include <vector>
 
 #include "core/AsyncJob.h"
+#include "core/GraphPlacement.h"
 #include "core/MediaMetadata.h"
+#include "core/MorphMask.h"
 #include "core/Project.h"
 #include "core/EvaluationCache.h"
 #include "core/Registry.h"
@@ -206,6 +208,14 @@ int portIndex(const Node &node, const std::string &name) {
     const std::vector<PortDesc> &ports = node.inputPorts();
     for (size_t i = 0; i < ports.size(); ++i) {
         if (ports[i].name == name) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int portBindingIndex(const Node &node, const std::string &binding) {
+    const std::vector<PortDesc> &ports = node.inputPorts();
+    for (size_t i = 0; i < ports.size(); ++i) {
+        if (ports[i].identity() == binding) return static_cast<int>(i);
     }
     return -1;
 }
@@ -626,15 +636,14 @@ std::string runRemap(Renderer &renderer, SampleLog &log, const std::string &audi
     if (!loaded->graph.connect(sourceId, 0, loadedShader->id, 1)) {
         return "could not seed link";
     }
-    std::vector<std::string> previous;
-    for (const PortDesc &port : loadedShader->inputPorts()) previous.push_back(port.name);
+    const std::vector<PortDesc> previous = loadedShader->inputPorts();
     loadedShader->setInputPorts({PortDesc{"uPrev", PortType::Image},
                                  PortDesc{"uUser[1]", PortType::Scalar},
                                  PortDesc{"uUser[0]", PortType::Scalar}});
     loaded->graph.remapInputLinks(loadedShader->id, previous);
     const Link *link = loaded->graph.findInputLink(loadedShader->id, 2);
     log.line("remapped_to_port=" + std::to_string(link ? link->toPort : -1));
-    if (!link || loadedShader->inputPorts()[static_cast<size_t>(link->toPort)].name !=
+    if (!link || loadedShader->inputPorts()[static_cast<size_t>(link->toPort)].identity() !=
                      "uUser[0]") {
         return "Shader links were not remapped by uniform name";
     }
@@ -971,6 +980,495 @@ std::string runPersistentReset(Renderer &renderer, SampleLog &log,
              "," + std::to_string(pixel.b));
     if (pixel.r > 3 || pixel.g > 3 || pixel.b > 3) {
         return "persistent feedback survived a project reset";
+    }
+    return {};
+}
+
+std::string runShaderMetadata(Renderer &renderer, SampleLog &log,
+                              const std::string &audioPath) {
+    Graph graph;
+    Node *shader = graph.addNode("render.shader", 120, 0);
+    if (!shader) return "could not build the Shader metadata sample";
+    shader->setText("shader", shaderPath("metadata_ports.glsl"));
+    const int shaderId = shader->id;
+    std::string detail;
+    auto loaded = persistSample(log, "08_shader_port_metadata",
+                                makeProject("Shader port metadata", std::move(graph), audioPath),
+                                renderer, &detail);
+    if (!loaded) return detail;
+    Node *node = loaded->graph.find(shaderId);
+    if (!node) return "Shader disappeared after loading its metadata sample";
+    if (node->inputPorts().size() != 10) {
+        return "Shader metadata did not produce exactly the exposed ports";
+    }
+    struct Expected {
+        const char *name;
+        const char *binding;
+        PortType type;
+    };
+    const Expected expected[] = {
+        {"Image", "uPrev", PortType::Image},
+        {"Mask", "uInput2", PortType::Image},
+        {"Audio analysis", "analysis", PortType::Analysis},
+        {"Drive", "uUser[0]", PortType::Scalar},
+        {"Tint", "uColorA", PortType::Color},
+        {"Motion", "uVector2", PortType::Vec2},
+        {"Direction", "uVector3", PortType::Vec3},
+        {"Weights", "uVector4", PortType::Vec4},
+        {"Transform", "uMatrix", PortType::Matrix},
+        {"Glow", "uColorC", PortType::Color},
+    };
+    for (size_t i = 0; i < node->inputPorts().size(); ++i) {
+        const PortDesc &port = node->inputPorts()[i];
+        log.line("port[" + std::to_string(i) + "]=" + port.name + " binding=" +
+                 port.identity() + " type=" + portTypeName(port.type));
+        if (port.name != expected[i].name || port.identity() != expected[i].binding ||
+            port.type != expected[i].type) {
+            return "Shader port metadata was not deserialized in declaration order";
+        }
+    }
+    const Param *drive = node->find("uUser[0]");
+    if (!drive || drive->label != "Drive" || std::fabs(drive->minValue - 0.25f) > 1.0e-6f ||
+        std::fabs(drive->maxValue - 3.0f) > 1.0e-6f ||
+        std::fabs(drive->value - 1.25f) > 1.0e-6f) {
+        return "Shader scalar metadata did not create its named ranged parameter";
+    }
+    const Param *tint = node->find("colorA");
+    const Param *glow = node->find("colorC");
+    if (tint) {
+        log.line("tint_rgba=" + std::to_string(tint->color.r) + "," +
+                 std::to_string(tint->color.g) + "," + std::to_string(tint->color.b) + "," +
+                 std::to_string(tint->color.a));
+    }
+    if (glow) {
+        log.line("glow_rgba=" + std::to_string(glow->color.r) + "," +
+                 std::to_string(glow->color.g) + "," + std::to_string(glow->color.b) + "," +
+                 std::to_string(glow->color.a));
+    }
+    if (!tint || node->find("colorB") || tint->color.r != 0x10 || tint->color.g != 0x20 ||
+        tint->color.b != 0x30 || tint->color.a != 0xFF || !glow ||
+        glow->color.r != 0x40 || glow->color.g != 0x50 || glow->color.b != 0x60) {
+        return "Shader colour parameters did not follow the exposed ports";
+    }
+    node->setFloat("uUser[0]", 2.0f);
+    node->setColor("colorA", Color{0x11, 0x22, 0x33, 0xFF});
+    const std::filesystem::path savePath =
+        std::filesystem::path(PF_TEST_OUTPUT_DIR) / "projects" /
+        "08_shader_port_metadata.pforge";
+    std::string saveError;
+    if (!loaded->save(savePath.string(), &saveError)) {
+        return "could not reserialize Shader metadata parameters: " + saveError;
+    }
+    Project roundTrip;
+    std::string loadError;
+    if (!roundTrip.load(savePath.string(), &loadError, &renderer.shaders())) {
+        return "could not reload Shader metadata parameters: " + loadError;
+    }
+    const Node *roundTripped = roundTrip.graph.find(shaderId);
+    const Param *savedDrive = roundTripped ? roundTripped->find("uUser[0]") : nullptr;
+    const Param *savedTint = roundTripped ? roundTripped->find("colorA") : nullptr;
+    if (!savedDrive || std::fabs(savedDrive->value - 2.0f) > 1.0e-6f || !savedTint ||
+        savedTint->color.r != 0x11 || savedTint->color.g != 0x22 ||
+        savedTint->color.b != 0x33) {
+        return "Shader metadata parameter values did not survive project serialization";
+    }
+    return {};
+}
+
+std::string runShaderMetadataFallback(Renderer &renderer, SampleLog &log,
+                                      const std::string &audioPath) {
+    Graph graph;
+    Node *shader = graph.addNode("render.shader", 120, 0);
+    if (!shader) return "could not build the Shader metadata fallback sample";
+    shader->setText("shader", shaderPath("metadata_fallback.glsl"));
+    const int shaderId = shader->id;
+    std::string detail;
+    auto loaded = persistSample(log, "09_shader_port_metadata_fallback",
+                                makeProject("Shader metadata fallback", std::move(graph), audioPath),
+                                renderer, &detail);
+    if (!loaded) return detail;
+    Node *node = loaded->graph.find(shaderId);
+    if (!node) return "Shader disappeared after loading its fallback sample";
+    for (const PortDesc &port : node->inputPorts()) {
+        log.line("fallback_port=" + port.name + " binding=" + port.identity());
+    }
+    if (node->inputPorts().size() != 2 || node->inputPorts()[0].name != "uPrev" ||
+        node->inputPorts()[1].name != "uUser[0]" ||
+        node->inputPorts()[1].identity() != "uUser[0]") {
+        return "Malformed Shader metadata did not fall back to legacy naming";
+    }
+    const Param *fallback = node->find("uUser[0]");
+    if (!fallback || std::fabs(fallback->minValue) > 1.0e-6f ||
+        std::fabs(fallback->maxValue - 1.0f) > 1.0e-6f) {
+        return "Legacy Shader fallback did not use its default scalar range";
+    }
+    return {};
+}
+
+std::string runShaderLegacyPortSchema(Renderer &renderer, SampleLog &log,
+                                      const std::string &audioPath) {
+    Graph graph;
+    Node *source = graph.addNode("src.audio", 0, 0);
+    Node *analyzer = graph.addNode("dsp.analyze", 140, 0);
+    Node *shader = graph.addNode("render.shader", 300, 0);
+    Node *video = graph.addNode("out.video", 500, 0);
+    if (!source || !analyzer || !shader || !video) {
+        return "could not build the legacy Shader port sample";
+    }
+    shader->setText("shader", shaderPath("metadata_ports.glsl"));
+    std::string error;
+    if (!Registry::applyShaderPorts(*shader, renderer.shaders(), &error)) return error;
+    const int analysisPort = portBindingIndex(*shader, "analysis");
+    if (analysisPort < 0) return "metadata Shader has no Analysis binding";
+    if (!graph.connect(source->id, 0, analyzer->id, 0) ||
+        !graph.connect(analyzer->id, 0, shader->id, analysisPort) ||
+        !graph.connect(shader->id, 0, video->id, 0)) {
+        return "could not wire the legacy Shader port sample";
+    }
+    const int shaderId = shader->id;
+    const int analyzerId = analyzer->id;
+    Project project = makeProject("Legacy Shader port schema", std::move(graph), audioPath);
+    const std::filesystem::path directory =
+        std::filesystem::path(PF_TEST_OUTPUT_DIR) / "projects";
+    const std::filesystem::path path = directory / "10_shader_legacy_port_schema.pforge";
+    json::Value root = project.toJson(directory.string());
+    root.set("version", 2);
+    // Version 2 stored the old inferred Analysis index (1), while metadata
+    // places Analysis after the two image ports (index 2).
+    for (auto &entry : root.object) {
+        if (entry.first != "connections") continue;
+        for (json::Value &connection : entry.second.array) {
+            if (connection["to"].asInt() == shaderId) connection.set("toPort", 1);
+        }
+    }
+    std::error_code dirError;
+    std::filesystem::create_directories(directory, dirError);
+    if (dirError) return "could not create the legacy Shader sample directory";
+    std::ofstream file(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (!file.good()) return "could not write the legacy Shader port sample";
+    file << json::write(root);
+    file.close();
+    log.line("project=" + path.string());
+
+    Project loaded;
+    std::string loadError;
+    if (!loaded.load(path.string(), &loadError, &renderer.shaders())) {
+        return "could not load the legacy Shader port sample: " + loadError;
+    }
+    Node *loadedShader = loaded.graph.find(shaderId);
+    if (!loadedShader) return "legacy Shader sample lost its Shader block";
+    const int migratedAnalysis = portBindingIndex(*loadedShader, "analysis");
+    const Link *link =
+        migratedAnalysis >= 0 ? loaded.graph.findInputLink(shaderId, migratedAnalysis) : nullptr;
+    log.line("old_to_port=1 new_analysis_port=" + std::to_string(migratedAnalysis) +
+             " migrated_from=" +
+             std::to_string(link ? link->fromNode : -1));
+    if (!link || link->fromNode != analyzerId || migratedAnalysis != analysisPort) {
+        return "version 2 Shader port indexes were not migrated by metadata binding";
+    }
+    return {};
+}
+
+std::string runMorphMask(Renderer &renderer, SampleLog &log,
+                         const std::string &audioPath) {
+    const auto polygonIsConvex = [](const std::vector<Vector2> &points) {
+        float sign = 0.0f;
+        for (size_t i = 0; i < points.size(); ++i) {
+            const Vector2 a = points[i];
+            const Vector2 b = points[(i + 1) % points.size()];
+            const Vector2 c = points[(i + 2) % points.size()];
+            const float turn =
+                (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+            if (std::fabs(turn) <= 1.0e-6f) continue;
+            if (sign == 0.0f) sign = turn;
+            else if ((turn > 0.0f) != (sign > 0.0f)) return false;
+        }
+        return points.size() >= 3;
+    };
+    Graph graph;
+    Node *morph = graph.addNode("render.morph_mask", 120, 0);
+    Node *video = graph.addNode("out.video", 380, 0);
+    if (!morph || !video || !graph.connect(morph->id, 0, video->id, 0)) {
+        return "could not build the Morph Mask sample";
+    }
+    Param *region = morph->find("region");
+    if (!region || region->kind != ParamKind::Region) {
+        return "Morph Mask has no Region parameter";
+    }
+    constexpr Vector2 firstPoint{0.5f, 0.05f};
+    constexpr Vector2 firstTangent{0.02f, 0.01f};
+    region->regionPoints[0] = firstPoint;
+    region->regionTangents[0] = firstTangent;
+    const Color beforeInterior = morph->pcolor("interior");
+    const Color beforeExterior = morph->pcolor("exterior");
+    const Color beforeBoundary = morph->pcolor("boundaryColor");
+    log.line("before_interior=" + std::to_string(beforeInterior.r) + "," +
+             std::to_string(beforeInterior.g) + "," + std::to_string(beforeInterior.b) + "," +
+             std::to_string(beforeInterior.a));
+    log.line("before_exterior=" + std::to_string(beforeExterior.r) + "," +
+             std::to_string(beforeExterior.g) + "," + std::to_string(beforeExterior.b) + "," +
+             std::to_string(beforeExterior.a));
+    log.line("before_boundary=" + std::to_string(beforeBoundary.r) + "," +
+             std::to_string(beforeBoundary.g) + "," + std::to_string(beforeBoundary.b) + "," +
+             std::to_string(beforeBoundary.a));
+    const int morphId = morph->id;
+    Project project = makeProject("Morph Mask render", std::move(graph), audioPath);
+    project.video.width = 160;
+    project.video.height = 90;
+    project.video.useAudioDuration = false;
+    project.video.duration = 1.0;
+    std::string detail;
+    auto loaded =
+        persistSample(log, "50_morph_mask", std::move(project), renderer, &detail);
+    if (!loaded) return detail;
+    Node *node = loaded->graph.find(morphId);
+    const Param *loadedRegion = node ? node->find("region") : nullptr;
+    if (!loadedRegion || loadedRegion->regionPoints.size() != 10 ||
+        loadedRegion->regionTangents.size() != 10 ||
+        std::fabs(loadedRegion->regionPoints[0].x - firstPoint.x) > 1.0e-6f ||
+        std::fabs(loadedRegion->regionPoints[0].y - firstPoint.y) > 1.0e-6f ||
+        std::fabs(loadedRegion->regionTangents[0].x - firstTangent.x) > 1.0e-6f ||
+        std::fabs(loadedRegion->regionTangents[0].y - firstTangent.y) > 1.0e-6f) {
+        return "Morph Mask points or tangent vectors did not round trip";
+    }
+    if (node->pfloat("conv", -1.0f) != 0.0f || node->pfloat("scale", -1.0f) != 1.0f ||
+        node->pfloat("smoothness", -1.0f) != 0.0f ||
+        std::fabs(node->pfloat("interpolation", -1.0f) - 0.07f) > 1.0e-6f) {
+        return "Morph Mask defaults changed";
+    }
+    if (node->inputPorts().size() != 6) {
+        return "Morph Mask modulation ports are incomplete";
+    }
+    for (const PortDesc &port : node->inputPorts()) {
+        if (port.type != PortType::Scalar) {
+            return "Morph Mask exposed a non-modulatable port";
+        }
+    }
+
+    EvalContext ctx;
+    ctx.width = 160;
+    ctx.height = 90;
+    ctx.fps = 60.0f;
+    ctx.duration = 1.0;
+    std::string error;
+    ImageBufferPtr image = renderer.renderFrame(loaded->graph, ctx, &error);
+    if (!image) return error.empty() ? "Morph Mask produced no image" : error;
+    Image pixels = LoadImageFromTexture(image->texture.texture);
+    int redPixels = 0;
+    for (int y = 0; y < pixels.height; ++y) {
+        const unsigned char *row = static_cast<const unsigned char *>(pixels.data) +
+                                   static_cast<size_t>(y) * pixels.width * 4;
+        for (int x = 0; x < pixels.width; ++x) {
+            const unsigned char *pixel = row + static_cast<size_t>(x) * 4;
+            if (pixel[0] > 100 && pixel[0] > pixel[1] + 35 && pixel[0] > pixel[2] + 35) {
+                ++redPixels;
+            }
+        }
+    }
+    const auto pixelAt = [&](int x, int y) {
+        const unsigned char *pixel = static_cast<const unsigned char *>(pixels.data) +
+                                     (static_cast<size_t>(y) * pixels.width + x) * 4;
+        return Color{pixel[0], pixel[1], pixel[2], pixel[3]};
+    };
+    const Color centre = pixelAt(pixels.width / 2, pixels.height / 2);
+    const Color corner = pixelAt(2, 2);
+    log.line("points=" + std::to_string(loadedRegion->regionPoints.size()) +
+             " tangents=" + std::to_string(loadedRegion->regionTangents.size()) +
+             " red_pixels=" + std::to_string(redPixels) +
+             " centre=" + std::to_string(centre.r) + "," + std::to_string(centre.g) + "," +
+             std::to_string(centre.b) + " corner=" + std::to_string(corner.r) + "," +
+             std::to_string(corner.g) + "," + std::to_string(corner.b));
+    UnloadImage(pixels);
+    if (centre.r < 235 || centre.g < 235 || centre.b < 235) {
+        return "Morph Mask interior did not use the default white";
+    }
+    if (corner.r > 18 || corner.g > 18 || corner.b > 18) {
+        return "Morph Mask exterior did not use the default black";
+    }
+    if (redPixels < 30) {
+        return "Morph Mask boundary did not use the default red";
+    }
+    const MorphMaskGeometry straight =
+        evaluateMorphMask(*loadedRegion, 0.0f, 1.0f, 0.0f, 0.0f, 0);
+    const MorphMaskGeometry smooth =
+        evaluateMorphMask(*loadedRegion, 0.0f, 1.0f, 1.0f, 0.07f, 0);
+    const MorphMaskGeometry convexed =
+        evaluateMorphMask(*loadedRegion, 1.0f, 1.0f, 0.0f, 0.0f, 0);
+    const MorphMaskGeometry maximumInterpolation =
+        evaluateMorphMask(*loadedRegion, 0.0f, 1.0f, 1.0f, 1.0f, 0);
+    const MorphMaskGeometry scaled =
+        evaluateMorphMask(*loadedRegion, 0.0f, 2.0f, 0.0f, 0.0f, 0);
+    bool tangentUntouched = convexed.tangents.size() == loadedRegion->regionTangents.size();
+    for (size_t i = 0; tangentUntouched && i < convexed.tangents.size(); ++i) {
+        tangentUntouched =
+            std::fabs(convexed.tangents[i].x - loadedRegion->regionTangents[i].x) <= 1.0e-6f &&
+            std::fabs(convexed.tangents[i].y - loadedRegion->regionTangents[i].y) <= 1.0e-6f;
+    }
+    bool convexityChangedPoints = false;
+    for (size_t i = 0; i < convexed.points.size(); ++i) {
+        if (std::fabs(convexed.points[i].x - straight.points[i].x) > 1.0e-5f ||
+            std::fabs(convexed.points[i].y - straight.points[i].y) > 1.0e-5f) {
+            convexityChangedPoints = true;
+            break;
+        }
+    }
+    const bool fullyConvex = polygonIsConvex(convexed.points);
+    Param degenerate = *loadedRegion;
+    degenerate.regionPoints = {
+        {0.2f, 0.2f}, {0.5f, 0.2f}, {0.8f, 0.2f},
+        {0.8f, 0.8f}, {0.2f, 0.8f},
+    };
+    degenerate.regionTangents.assign(degenerate.regionPoints.size(), Vector2{});
+    normalizeMorphMask(&degenerate);
+    const MorphMaskGeometry filteredSpur =
+        evaluateMorphMask(degenerate, 1.0f, 1.0f, 0.0f, 0.0f, 0);
+
+    degenerate.regionPoints = {
+        {0.5f, 0.5f}, {0.2f, 0.2f}, {0.5f, 0.2f}, {0.5f, 0.5f},
+        {0.2f, 0.5f}, {0.5f, 0.5f}, {0.8f, 0.5f}, {0.8f, 0.8f},
+        {0.5f, 0.8f},
+    };
+    degenerate.regionTangents.assign(degenerate.regionPoints.size(), Vector2{});
+    normalizeMorphMask(&degenerate);
+    const MorphMaskGeometry sharedVertex =
+        evaluateMorphMask(degenerate, 1.0f, 1.0f, 0.0f, 0.0f, 0);
+    log.line("degenerate_spur_convex=" + std::to_string(polygonIsConvex(filteredSpur.points)) +
+             " shared_vertex_convex=" +
+             std::to_string(polygonIsConvex(sharedVertex.points)));
+    const float straightRadius =
+        std::hypot(straight.points[0].x - straight.centre.x,
+                   straight.points[0].y - straight.centre.y);
+    const float scaledRadius =
+        std::hypot(scaled.points[0].x - scaled.centre.x,
+                   scaled.points[0].y - scaled.centre.y);
+    log.line("boundary_straight=" + std::to_string(straight.boundary.size()) +
+             " boundary_smooth=" + std::to_string(smooth.boundary.size()) +
+             " boundary_max=" + std::to_string(maximumInterpolation.boundary.size()) +
+             " scale_ratio=" + std::to_string(scaledRadius / std::max(1.0e-6f, straightRadius)));
+    if (straight.boundary.size() != 10 || straight.points.size() != 10 ||
+        smooth.boundary.size() != 80 || !tangentUntouched ||
+        !convexityChangedPoints || !fullyConvex ||
+        !polygonIsConvex(filteredSpur.points) || !polygonIsConvex(sharedVertex.points) ||
+        maximumInterpolation.boundary.size() != 1000 ||
+        std::fabs(scaledRadius - straightRadius * 2.0f) > 1.0e-4f) {
+        return "Morph Mask morph stages did not preserve their stated semantics";
+    }
+
+    node->setFloat("blur", 12.0f);
+    image = renderer.renderFrame(loaded->graph, ctx, &error);
+    if (!image) return error.empty() ? "Morph Mask blur produced no image" : error;
+    pixels = LoadImageFromTexture(image->texture.texture);
+    int blurredRedPixels = 0;
+    for (int y = 0; y < pixels.height; ++y) {
+        const unsigned char *row = static_cast<const unsigned char *>(pixels.data) +
+                                   static_cast<size_t>(y) * pixels.width * 4;
+        for (int x = 0; x < pixels.width; ++x) {
+            const unsigned char *pixel = row + static_cast<size_t>(x) * 4;
+            if (pixel[0] > 100 && pixel[0] > pixel[1] + 35 && pixel[0] > pixel[2] + 35) {
+                ++blurredRedPixels;
+            }
+        }
+    }
+    UnloadImage(pixels);
+    log.line("blur_red_pixels=" + std::to_string(blurredRedPixels));
+    if (blurredRedPixels <= redPixels) {
+        return "Morph Mask post blur did not spread the boundary";
+    }
+    return {};
+}
+
+std::string runMorphMaskSelfIntersection(Renderer &renderer, SampleLog &log,
+                                         const std::string &audioPath) {
+    Graph graph;
+    Node *morph = graph.addNode("render.morph_mask", 120, 0);
+    Node *video = graph.addNode("out.video", 380, 0);
+    if (!morph || !video || !graph.connect(morph->id, 0, video->id, 0)) {
+        return "could not build the self-intersecting Morph Mask sample";
+    }
+    Param *region = morph->find("region");
+    if (!region) return "Morph Mask has no Region parameter";
+    const std::vector<Vector2> bowTie = {
+        {0.2f, 0.2f}, {0.8f, 0.8f}, {0.2f, 0.8f}, {0.8f, 0.2f},
+    };
+    region->regionPoints = bowTie;
+    region->regionTangents.assign(bowTie.size(), Vector2{});
+    morph->setFloat("smoothness", 0.0f);
+    morph->setFloat("interpolation", 0.0f);
+    morph->setBool("boundaryEnabled", false);
+    const int morphId = morph->id;
+    Project project = makeProject("Morph Mask self intersection", std::move(graph), audioPath);
+    project.video.width = 200;
+    project.video.height = 200;
+    project.video.useAudioDuration = false;
+    project.video.duration = 1.0;
+    std::string detail;
+    auto loaded = persistSample(log, "51_morph_mask_self_intersection", std::move(project),
+                                renderer, &detail);
+    if (!loaded) return detail;
+    Node *node = loaded->graph.find(morphId);
+    if (!node) return "self-intersecting Morph Mask lost its block";
+
+    EvalContext ctx;
+    ctx.width = 200;
+    ctx.height = 200;
+    ctx.fps = 60.0f;
+    ctx.duration = 1.0;
+    std::string error;
+    ImageBufferPtr image = renderer.renderFrame(loaded->graph, ctx, &error);
+    if (!image) return error.empty() ? "self-intersecting Morph Mask produced no image" : error;
+    Image pixels = LoadImageFromTexture(image->texture.texture);
+    const auto inside = [&](float x, float y) {
+        bool result = false;
+        for (size_t i = 0, j = bowTie.size() - 1; i < bowTie.size(); j = i++) {
+            const Vector2 a = bowTie[i];
+            const Vector2 b = bowTie[j];
+            if ((a.y > y) == (b.y > y)) continue;
+            const float crossing = (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x;
+            if (x < crossing) result = !result;
+        }
+        return result;
+    };
+    int compared = 0;
+    int mismatches = 0;
+    for (int gy = 1; gy <= 9; ++gy) {
+        for (int gx = 1; gx <= 9; ++gx) {
+            const float fx = static_cast<float>(gx) / 10.0f;
+            const float fy = static_cast<float>(gy) / 10.0f;
+            float nearestBoundary = 1.0e20f;
+            for (size_t i = 0; i < bowTie.size(); ++i) {
+                const Vector2 a = bowTie[i];
+                const Vector2 b = bowTie[(i + 1) % bowTie.size()];
+                const Vector2 segment{b.x - a.x, b.y - a.y};
+                const float lengthSquared =
+                    segment.x * segment.x + segment.y * segment.y;
+                const float t = std::clamp(
+                    ((fx - a.x) * segment.x + (fy - a.y) * segment.y) /
+                        std::max(1.0e-8f, lengthSquared),
+                    0.0f, 1.0f);
+                const float dx = fx - (a.x + segment.x * t);
+                const float dy = fy - (a.y + segment.y * t);
+                nearestBoundary = std::min(nearestBoundary, std::sqrt(dx * dx + dy * dy));
+            }
+            if (nearestBoundary < 0.03f) continue;
+            const int x = std::clamp(static_cast<int>(fx * pixels.width), 0, pixels.width - 1);
+            const int y = std::clamp(static_cast<int>(fy * pixels.height), 0, pixels.height - 1);
+            const unsigned char *pixel = static_cast<const unsigned char *>(pixels.data) +
+                                         (static_cast<size_t>(y) * pixels.width + x) * 4;
+            const bool renderedInside = pixel[0] > 180;
+            ++compared;
+            if (renderedInside != inside(fx, fy)) {
+                ++mismatches;
+                log.line("mismatch x=" + std::to_string(fx) + " y=" + std::to_string(fy) +
+                         " rendered=" + std::to_string(renderedInside) +
+                         " expected=" + std::to_string(inside(fx, fy)));
+            }
+        }
+    }
+    UnloadImage(pixels);
+    log.line("compared=" + std::to_string(compared) +
+             " mismatches=" + std::to_string(mismatches));
+    if (compared < 30 || mismatches != 0) {
+        return "self-intersecting Morph Mask did not follow even-odd coverage";
     }
     return {};
 }
@@ -1526,9 +2024,9 @@ std::string runVideoPassReuse(Renderer &renderer, SampleLog &log,
     ctx.fps = 60.0f;
     ctx.duration = 1.0;
     ctx.audio = audio;
-    ctx.audioTime = 0.1;
-    ctx.time = 0.1;
-    ctx.frame = 6;
+    ctx.audioTime = 1000.0 / 48000.0;
+    ctx.frame = 1;
+    ctx.time = static_cast<double>(ctx.frame) / ctx.fps;
     ctx.offline = true;
     if (!loaded->graph.evaluate(ctx)) return loaded->graph.lastError;
     logNodeProfile(log, loaded->graph);
@@ -1544,6 +2042,88 @@ std::string runVideoPassReuse(Renderer &renderer, SampleLog &log,
     if (loaded->graph.lastAudioRateRegionsEvaluated != 0 ||
         loaded->graph.lastAudioRateSamples != 0) {
         return "video pass re-evaluated an audio-only ADC/DAC region";
+    }
+    return {};
+}
+
+std::string runTimelineWaveformDuration(Renderer &renderer, SampleLog &log,
+                                        const std::string &audioPath) {
+    Project project = makeProject("Timeline waveform duration", {}, audioPath);
+    project.video.useAudioDuration = false;
+    project.video.duration = 2.0;
+    project.audio.duration = 5.0;
+    std::string detail;
+    auto loaded =
+        persistSample(log, "47_timeline_waveform_duration", project, renderer, &detail);
+    if (!loaded) return detail;
+    constexpr double clipDuration = 5.0;
+    constexpr int buckets = 100;
+
+    const int start = loaded->audioOverviewBucketAt(0.0, clipDuration, buckets);
+    const int quarter = loaded->audioOverviewBucketAt(0.5, clipDuration, buckets);
+    const int middle = loaded->audioOverviewBucketAt(1.0, clipDuration, buckets);
+    const int lastVisible = loaded->audioOverviewBucketAt(1.99, clipDuration, buckets);
+    log.line("duration=2 start=" + std::to_string(start) +
+             " quarter=" + std::to_string(quarter) + " middle=" + std::to_string(middle) +
+             " last=" + std::to_string(lastVisible));
+    if (start != 0 || quarter != 10 || middle != 20 || lastVisible != 39) {
+        return "a shorter manual duration did not zoom into the audio overview";
+    }
+
+    loaded->video.duration = 10.0;
+    const int endOfAudio = loaded->audioOverviewBucketAt(4.99, clipDuration, buckets);
+    const int afterLong = loaded->audioOverviewBucketAt(5.0, clipDuration, buckets);
+    const int silenceTail = loaded->audioOverviewBucketAt(9.99, clipDuration, buckets);
+    log.line("duration=10 audio_end=" + std::to_string(endOfAudio) +
+             " after=" + std::to_string(afterLong) +
+             " tail=" + std::to_string(silenceTail));
+    if (endOfAudio != 99 || afterLong != -1 || silenceTail != -1) {
+        return "a longer manual duration did not zoom out into an opaque silence tail";
+    }
+
+    loaded->video.useAudioDuration = true;
+    loaded->video.trimStart = 1.0;
+    const int trimmedStart = loaded->audioOverviewBucketAt(0.0, clipDuration, buckets);
+    const int trimmedEnd = loaded->audioOverviewBucketAt(3.99, clipDuration, buckets);
+    log.line("trimmed_start=" + std::to_string(trimmedStart) +
+             " trimmed_end=" + std::to_string(trimmedEnd));
+    if (trimmedStart != 20 || trimmedEnd != 99) {
+        return "trimming no longer maps the first timeline frame to the trimmed audio position";
+    }
+    return {};
+}
+
+std::string runNodeSpawnZoom(Renderer &renderer, SampleLog &log,
+                             const std::string &audioPath) {
+    Project project = makeProject("Node spawn zoom", {}, audioPath);
+    project.view.panX = -1800.0f;
+    project.view.panY = -920.0f;
+    project.view.zoom = 2.5f;
+    std::string detail;
+    auto loaded = persistSample(log, "48_node_spawn_zoom", project, renderer, &detail);
+    if (!loaded) return detail;
+
+    const Rectangle viewport{100.0f, 60.0f, 900.0f, 650.0f};
+    constexpr float nodeWidth = 192.0f;
+    constexpr float nodeHeight = 140.0f;
+    constexpr float margin = 10.0f;
+    const Vector2 world =
+        graphNodeSpawnPosition(viewport, loaded->view.panX, loaded->view.panY, loaded->view.zoom,
+                               nodeWidth, nodeHeight, 11, margin);
+    const float screenX = viewport.x + world.x * loaded->view.zoom + loaded->view.panX;
+    const float screenY = viewport.y + world.y * loaded->view.zoom + loaded->view.panY;
+    const float screenRight = screenX + nodeWidth * loaded->view.zoom;
+    const float screenBottom = screenY + nodeHeight * loaded->view.zoom;
+    log.line("zoom=" + std::to_string(loaded->view.zoom) +
+             " screen_x=" + std::to_string(screenX) +
+             " screen_y=" + std::to_string(screenY) +
+             " screen_right=" + std::to_string(screenRight) +
+             " screen_bottom=" + std::to_string(screenBottom));
+    if (screenX < viewport.x + margin - 1.0e-3f ||
+        screenY < viewport.y + margin - 1.0e-3f ||
+        screenRight > viewport.x + viewport.width - margin + 1.0e-3f ||
+        screenBottom > viewport.y + viewport.height - margin + 1.0e-3f) {
+        return "zoomed canvas placement put the new block outside the visible border";
     }
     return {};
 }
@@ -2375,6 +2955,90 @@ std::string runAmountVcaMigration(Renderer &renderer, SampleLog &log,
     return {};
 }
 
+std::string runAdcDacLiveRewire(Renderer &renderer, SampleLog &log,
+                                const std::string &audioPath) {
+    Project project = makeProject("ADC DAC live rewire", makeAudioBridge(), audioPath);
+    Node *adc = nullptr;
+    Node *dac = nullptr;
+    for (Node &node : project.graph.nodes) {
+        if (node.kind == "dsp.adc") adc = &node;
+        if (node.kind == "dsp.dac") dac = &node;
+    }
+    if (!adc || !dac) return "could not find the ADC/DAC bridge";
+    const int adcId = adc->id;
+    const int dacId = dac->id;
+    std::string detail;
+    auto loaded = persistSample(log, "46_adc_dac_live_rewire", std::move(project), renderer,
+                                &detail);
+    if (!loaded) return detail;
+    Node *loadedAdc = loaded->graph.find(adcId);
+    Node *loadedDac = loaded->graph.find(dacId);
+    if (!loadedAdc || !loadedDac) return "the ADC/DAC live-rewire sample lost a block";
+
+    const std::string directIdentity = Exporter::audioRouteIdentity(*loaded);
+    const AudioRoute directRoute = Exporter::audioRoute(*loaded);
+    if (directRoute != AudioRoute::Source) {
+        return "the untouched ADC/DAC bridge was not classified as a source passthrough";
+    }
+
+    const auto audio = makeTone();
+    EvalContext ctx;
+    ctx.fps = 60.0f;
+    ctx.duration = 1.0;
+    ctx.audio = audio;
+    ctx.audioTime = 1000.0 / 48000.0;
+    ctx.frame = 1;
+    ctx.time = static_cast<double>(ctx.frame) / ctx.fps;
+    ctx.offline = false;
+    if (!loaded->graph.evaluate(ctx)) return loaded->graph.lastError;
+    Node *directDac = loaded->graph.find(dacId);
+    const AudioBuffer *directWindow =
+        directDac && directDac->audioRenderOutput ? directDac->audioRenderOutput.get() : nullptr;
+    if (!directWindow || directWindow->channels < 2 || directWindow->samples.size() < 2) {
+        return "the untouched ADC/DAC bridge produced no stereo window";
+    }
+    const float directLeft = directWindow->samples[0];
+    const float directRight = directWindow->samples[1];
+
+    loaded->graph.disconnectInput(dacId, 1);
+    if (!loaded->graph.connect(adcId, 0, dacId, 1)) {
+        return "could not rewire the DAC's second channel during the sample";
+    }
+    const std::string processedIdentity = Exporter::audioRouteIdentity(*loaded);
+    const AudioRoute processedRoute = Exporter::audioRoute(*loaded);
+    log.line("direct_route=" + std::to_string(static_cast<int>(directRoute)) +
+             " processed_route=" + std::to_string(static_cast<int>(processedRoute)));
+    log.line("direct_identity=" + directIdentity);
+    log.line("processed_identity=" + processedIdentity);
+    if (processedRoute != AudioRoute::Processed ||
+        processedIdentity == directIdentity) {
+        return "mid-playback ADC/DAC rewiring did not invalidate the monitor route";
+    }
+
+    // Re-evaluate the same project frame. A stale DAC key would reuse
+    // directWindow and leave the right channel untouched.
+    if (!loaded->graph.evaluate(ctx)) return loaded->graph.lastError;
+    Node *renderedDac = loaded->graph.find(dacId);
+    const AudioBuffer *window =
+        renderedDac && renderedDac->audioRenderOutput
+            ? renderedDac->audioRenderOutput.get()
+            : nullptr;
+    if (!window || window->channels < 2 || window->samples.size() < 2) {
+        return "the rewired ADC/DAC path produced no stereo window";
+    }
+    const float left = window->samples[0];
+    const float right = window->samples[1];
+    log.line("direct_left=" + std::to_string(directLeft) + " direct_right=" +
+             std::to_string(directRight) + " processed_left=" + std::to_string(left) +
+             " processed_right=" + std::to_string(right));
+    if (std::fabs(directLeft - directRight) < 1.0e-4f ||
+        std::fabs(left - directLeft) > 1.0e-5f ||
+        std::fabs(left - right) > 1.0e-6f) {
+        return "the graph kept rendering the pre-rewire audio path";
+    }
+    return {};
+}
+
 std::string runFilterImpulseTrigger(Renderer &renderer, SampleLog &log,
                                     const std::string &audioPath) {
     Graph graph;
@@ -2560,6 +3224,18 @@ bool runRegressionSampleSuite(Renderer &renderer, const std::string &audioPath,
         {"shader_string_literals", "Tokens in shader string literals fabricated input ports",
          runScannerLiterals},
         {"shader_link_remap", "Shader port changes rerouted existing link indices", runRemap},
+        {"shader_port_metadata", "Shader metadata did not define named typed port controls",
+         runShaderMetadata},
+        {"shader_metadata_fallback", "Malformed Shader metadata did not fall back safely",
+         runShaderMetadataFallback},
+        {"shader_legacy_port_schema",
+         "Version 2 Shader port indexes were not remapped by metadata binding",
+         runShaderLegacyPortSchema},
+        {"morph_mask_render", "Morph Mask geometry, colours or persistence were broken",
+         runMorphMask},
+        {"morph_mask_self_intersection",
+         "Self-intersecting Morph Mask borders left uncovered fill regions",
+         runMorphMaskSelfIntersection},
         {"audio_end_padding", "Audio-rate region truncated at source end instead of padding silence",
          runSourceEndPadding},
         {"export_state_isolation", "Preview DSP state contaminated offline export",
@@ -2605,6 +3281,11 @@ bool runRegressionSampleSuite(Renderer &renderer, const std::string &audioPath,
          runFractionalWindow},
         {"video_pass_audio_reuse", "Video pass re-rendered audio-only ADC/DAC branches",
          runVideoPassReuse},
+        {"timeline_waveform_duration",
+         "Manual project duration did not zoom the timeline audio overview",
+         runTimelineWaveformDuration},
+        {"node_spawn_zoom", "New blocks spawned outside the visible canvas when zoomed",
+         runNodeSpawnZoom},
         {"saved_media_metadata", "Opened projects trusted stale saved media metadata",
          runMediaMetadata},
         {"direct_preview_clock", "Direct-source preview integrated wall time instead of audio",
@@ -2643,6 +3324,9 @@ bool runRegressionSampleSuite(Renderer &renderer, const std::string &audioPath,
         {"amount_vca_migration",
          "Legacy Amount / VCA linear gain was not migrated to dry/wet dB semantics",
          runAmountVcaMigration},
+        {"adc_dac_live_rewire",
+         "ADC/DAC rewiring during playback did not invalidate the monitor route",
+         runAdcDacLiveRewire},
     };
 
     bool ok = true;
