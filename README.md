@@ -358,7 +358,6 @@ opened.
 | Vector4 | X, Y, Z, W | Vector4, X, Y, Z, W | |
 | Matrix | Row 0..3 (Vector4) | Matrix | 2x2, 3x3 or 4x4, edited as a grid of numeric boxes; a connected Vector4 row overwrites that row |
 | Determinant | Matrix | Determinant, Trace | of the top-left 2x2/3x3/4x4 block |
-| Noise | - | Scalar | Value noise, sample & hold or pink-ish, 0..1 (Math because it takes no Audio/Analysis input) |
 
 Arithmetic, Automation, Matrix and Determinant show a symbol in the middle of
 their block (`+`, `-`, `x`, `/`, `<=`, `>=`, `%`, `0..1`, `+/-`, `3x3`) so the
@@ -377,6 +376,7 @@ input on **Geometry**.
 | Block | Inputs | Outputs | Notes |
 | --- | --- | --- | --- |
 | LFO | Phase, Frequency, Amplitude, Offset | Value | sine/triangle/saw/square/random, free-running or tempo-synced; the frequency input shifts by octaves, amplitude scales and offset is added |
+| Noise | - | Scalar | Value noise, sample & hold or pink-ish, 0..1. It is a Modulation source because its implicit time/random state means it is not a pure Math function |
 | Automation | Depth, Offset | Value | Keyframed curve edited in the Inspector; unipolar 0..1 or bipolar -1..1, with modulatable depth/offset. The curve is drawn over the matching audio section. Every automation has a timeline lane showing its curve and keys: full-timeline curves span the ruler, Loop shows repeated cycles, and Slice draws a colour-coded Start..Finish window with two draggable handles. Before Start the output holds the curve's first value, after Finish its last one, and a Start dragged past the Finish plays the curve backwards. Slice takes precedence over Loop |
 | Amount / VCA | In, Amount, Gain, Offset | Out | Crossfades the dry input with a wet chain: Gain in dB (`-96 dB` acts as `-inf`, maximum `+36 dB`), a blend towards signed `cbrt(x)`, offset, then optional quantising. Amount `0` is fully dry and `1` fully wet; Gain and Offset only affect the wet branch |
 | Ringbuffer | In, Speed, Phase offset, Clean, Reset Phase | Input, Average, Buffer | Records the scalar into an O(1) loop buffer. At video rate *Size* is 2..1024 samples; on an ADC-driven branch it switches to *Size (s)* and allocates `seconds x sample rate`. *Speed* is loops/second with octave modulation; *Phase offset* shifts the read head. Clean zeroes and restarts the stored signal; Reset Phase sets the internal read phase to zero while leaving Inspector parameters untouched |
@@ -443,6 +443,7 @@ uncovered regions.
 | --- | --- | --- | --- |
 | Sticky Note | - | - | A note with no ports and no effect on the render. Its text is edited in a large wrapped box in the Inspector (Enter breaks a line), and the block grows with the text - never smaller than its default size |
 | Group | - | - | Owns blocks: drop one inside to add it (the frame highlights while you drag over it), drag it out to remove it. Members are re-arranged in layers that follow the chain and move with the frame; `Depth tolerance` merges that many neighbouring depths into one layer, and groups cannot be nested |
+| Pure Function | typed input/output pairs | corresponding typed outputs | An acyclic Math container with internal Scalar `Input` and `Output` blocks. Drag a Scalar, Vector2/3/4, Matrix or Color port onto **Drag here to apply function** to add a matching pair. The value is unpacked into components, every component runs through the internal Math graph, and the results are repacked. Dragging an SDT input to the reserved target creates the opposite consumer pair. Removing an input link removes its paired output and outgoing links; removing output links keeps the pair |
 
 Sorting blocks draw as greyscale cards instead of a category colour: a light
 card with deep grey text on the dark theme, a dark card with light grey text on
@@ -470,6 +471,16 @@ happened to sit:
 - the frame is sized from the arranged members, so it grows and shrinks with
   them, and the member list heals itself: a deleted block, a nested group or an
   id already claimed by another group is dropped from the `Members` text.
+
+**Pure Function** uses the same derived layout but is a semantic boundary, not
+just a visual container. Its two permanent internal Scalar blocks are `Input`
+(one output) and `Output` (one input-only sink); only Math-category blocks can join, and Noise lives under
+Modulation so it cannot introduce implicit time or random state. Scalar values
+use one lane, Vector2/3/4 use two/three/four lanes, Color uses four normalized
+RGBA lanes, and Matrix uses sixteen row-major lanes. Each lane evaluates the same
+Input -> Math -> Output graph, then the matching external pair repacks the result.
+Feedback is rejected across both the internal Math graph and the container
+boundary; no implicit one-frame or one-sample delay exists.
 
 Overlapping blocks layer by their id - the block added later draws on top, and
 that includes its in-block visual (a spectrum, a meter, a curve) and its footer:
@@ -794,7 +805,7 @@ cd build/bin
 ./PulseForge.exe --shot ui.png selftest_input.wav   # headless UI capture
 ```
 
-`pf_selftest` first generates, reloads and runs 46 isolated regression projects,
+`pf_selftest` first generates, reloads and runs 47 isolated regression projects,
 one defect per project. Their `.pforge` files and per-case profiling logs are
 kept in `build/regression_samples/projects/` and
 `build/regression_samples/logs/`; [the sample index](tests/REGRESSION_SAMPLES.md)

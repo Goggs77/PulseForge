@@ -2754,9 +2754,9 @@ int main(int argc, char **argv) {
                         }
 
                         const NodeDef *noise = Registry::instance().find("dsp.noise");
-                        if (!noise || noise->category != "Math") {
+                        if (!noise || noise->category != "Modulation") {
                             dynOk = false;
-                            dynWhat = "Noise is not in the Math category";
+                            dynWhat = "Noise is not in the Modulation category";
                         }
 
                         if (dynOk) {

@@ -1,7 +1,7 @@
-// Sorting blocks: the Sticky Note and the Group. A group owns a list of block
-// ids (the `members` text parameter) and arranges them in layers that follow
-// the signal chain; this header is the graph half of that, the canvas owns the
-// geometry.
+// Sorting blocks: the Sticky Note, Group and Pure Function. A container owns a
+// list of block ids (the `members` text parameter) and arranges them in layers
+// that follow the signal chain; this header is the graph half of that, the canvas
+// owns the geometry.
 #pragma once
 
 #include <string>

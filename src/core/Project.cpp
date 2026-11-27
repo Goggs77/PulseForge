@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "core/MorphMask.h"
+#include "core/PureFunction.h"
 #include "core/Registry.h"
 #include "render/Palette.h"
 #include "render/ShaderLibrary.h"
@@ -1064,6 +1065,10 @@ bool Project::fromJson(const json::Value &root, const std::string &projectDir, s
             migratedSpectrumNodes.push_back(node->id);
         }
     }
+
+    // Pure Function schemas are configuration-derived, so restore them after
+    // all member blocks and parameters exist but before validating links.
+    synchronizePureFunctions(graph);
 
     const json::Value &connections = root["connections"];
     for (size_t i = 0; i < connections.size(); ++i) {

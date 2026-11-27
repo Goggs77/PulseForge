@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "core/Profile.h"
+#include "core/PureFunction.h"
 #include "core/Registry.h"
 #include "raylib.h"
 
@@ -30,6 +31,7 @@ Node *Graph::addNode(const std::string &kind, float x, float y) {
     if (node) {
         node->x = x;
         node->y = y;
+        if (isPureFunction(*node)) ensurePureFunctionNodes(*this, *node);
     }
     return node;
 }
@@ -55,13 +57,22 @@ Node *Graph::addNodeWithId(int id, const std::string &kind) {
 }
 
 void Graph::removeNode(int id) {
+    std::vector<int> ownedBoundaries;
+    if (const Node *node = find(id); node && isPureFunction(*node)) {
+        for (const Node &candidate : nodes) {
+            if (isPureFunctionBoundary(candidate) && candidate.pint("owner", 0) == id) {
+                ownedBoundaries.push_back(candidate.id);
+            }
+        }
+    }
     removeLinksTouching(id);
     for (size_t i = 0; i < nodes.size(); ++i) {
         if (nodes[i].id == id) {
             nodes.erase(nodes.begin() + static_cast<long>(i));
-            return;
+            break;
         }
     }
+    for (const int boundary : ownedBoundaries) removeNode(boundary);
 }
 
 Node *Graph::find(int id) {
@@ -94,6 +105,15 @@ bool Graph::canConnect(int fromNode, int fromPort, int toNode, int toPort, std::
     }
     if (fromNode == toNode) {
         if (why) *why = "a block cannot feed itself";
+        return false;
+    }
+    const Node *sourceFunction = pureFunctionOwnerForMember(*this, fromNode);
+    const Node *targetFunction = pureFunctionOwnerForMember(*this, toNode);
+    if ((sourceFunction || targetFunction) &&
+        (!sourceFunction || !targetFunction || sourceFunction->id != targetFunction->id)) {
+        if (why) {
+            *why = "Pure Function internals only connect through their typed container ports";
+        }
         return false;
     }
     if (!source->def || !target->def) {
@@ -1065,12 +1085,15 @@ bool evaluateAudioRegion(Graph &graph, const AudioRateRegionPlan &plan, EvalCont
 
 bool Graph::evaluate(EvalContext &ctx) {
     ctx.evaluation = ++evaluationSerial;
+    ctx.graph = this;
     lastAudioRateRegions = 0;
     lastAudioRateRegionsEvaluated = 0;
     lastAudioRateSamples = 0;
     lastAudioRateMs = 0.0;
     syncDynamicChannelPorts(*this);
     syncSpectrumPresets(*this);
+    synchronizePureFunctions(*this);
+    pruneDisconnectedPureFunctionPairs(*this);
     for (Node &node : nodes) node.runsAudioRate = false;
     std::vector<int> order;
     if (!topologicalOrder(order, &lastError)) return false;
@@ -1090,6 +1113,7 @@ bool Graph::evaluate(EvalContext &ctx) {
         for (const int id : order) {
             Node *node = find(id);
             if (!node || !node->enabled || !node->def) continue;
+            if (pureFunctionOwnerForMember(*this, id)) continue;
             evaluateFrameNode(*this, *node, ctx, true);
         }
         return true;
@@ -1107,7 +1131,9 @@ bool Graph::evaluate(EvalContext &ctx) {
             continue;
         }
         Node *node = find(step.nodeId);
-        if (node && node->enabled) evaluateFrameNode(*this, *node, ctx, true);
+        if (node && node->enabled && !pureFunctionOwnerForMember(*this, step.nodeId)) {
+            evaluateFrameNode(*this, *node, ctx, true);
+        }
     }
     return true;
 }

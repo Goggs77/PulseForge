@@ -20,7 +20,9 @@
 #include "core/MorphMask.h"
 #include "core/Project.h"
 #include "core/EvaluationCache.h"
+#include "core/PureFunction.h"
 #include "core/Registry.h"
+#include "core/Sorting.h"
 #include "dsp/Analysis.h"
 #include "export/Exporter.h"
 #include "export/FFmpeg.h"
@@ -2955,6 +2957,245 @@ std::string runAmountVcaMigration(Renderer &renderer, SampleLog &log,
     return {};
 }
 
+std::string runPureFunction(Renderer &renderer, SampleLog &log,
+                            const std::string &audioPath) {
+    Graph graph;
+    Node *group = graph.addNode(kPureFunctionKind, 240.0f, 120.0f);
+    if (!group) return "Pure Function block was not registered";
+    const int groupId = group->id;
+    Node *input = pureFunctionInput(graph, *group);
+    Node *output = pureFunctionOutput(graph, *group);
+    Node *arithmetic = graph.addNode("math.arithmetic", 400.0f, 120.0f);
+    if (!input || !output || !arithmetic) {
+        return "Pure Function did not create its scalar boundary blocks";
+    }
+    if (!output->outputPorts().empty() || output->inputPorts().size() != 1) {
+        return "Pure Function Output must be an input-only sink";
+    }
+    arithmetic->setInt("op", 0);
+    arithmetic->setFloat("bValue", 1.0f);
+    std::vector<int> members = parseGroupMembers(group->pstr("members"));
+    members.push_back(arithmetic->id);
+    group->setText("members", formatGroupMembers(members));
+    std::string why;
+    if (!graph.connect(input->id, 0, arithmetic->id, 0, &why) ||
+        !graph.connect(arithmetic->id, 0, output->id, 0, &why)) {
+        return "could not assemble the Pure Function scalar graph: " + why;
+    }
+
+    Node *scalar = graph.addNode("math.constant", 40.0f, 0.0f);
+    Node *vector = graph.addNode("math.vec3", 40.0f, 120.0f);
+    Node *matrix = graph.addNode("math.matrix", 40.0f, 260.0f);
+    Node *colourVector = graph.addNode("math.vec4", 40.0f, 400.0f);
+    if (!scalar || !vector || !matrix || !colourVector) {
+        return "could not create the Pure Function typed sources";
+    }
+    scalar->setFloat("value", 0.25f);
+    vector->setFloat("x", 0.25f);
+    vector->setFloat("y", -0.5f);
+    vector->setFloat("z", 2.0f);
+    colourVector->setFloat("x", 0.25f);
+    colourVector->setFloat("y", 0.5f);
+    colourVector->setFloat("z", 0.75f);
+    colourVector->setFloat("w", 1.0f);
+
+    const int scalarPair =
+        addPureFunctionPair(graph, *group, PortType::Scalar, "Scalar lane", &why);
+    const int vectorPair =
+        addPureFunctionPair(graph, *group, PortType::Vec3, "Vector lane", &why);
+    const int matrixPair =
+        addPureFunctionPair(graph, *group, PortType::Matrix, "Matrix lane", &why);
+    const int colourPair =
+        addPureFunctionPair(graph, *group, PortType::Color, "Colour lane", &why);
+    if (scalarPair < 0 || vectorPair < 0 || matrixPair < 0 || colourPair < 0 ||
+        !graph.connect(scalar->id, 0, groupId, scalarPair, &why) ||
+        !graph.connect(vector->id, 0, groupId, vectorPair, &why) ||
+        !graph.connect(matrix->id, 0, groupId, matrixPair, &why) ||
+        !graph.connect(colourVector->id, 0, groupId, colourPair, &why)) {
+        return "could not connect the Pure Function typed pairs: " + why;
+    }
+    synchronizePureFunctions(graph);
+    if (pureFunctionPairs(*group).size() != 4 ||
+        group->inputPorts().size() != 5 || group->outputPorts().size() != 4 ||
+        group->inputPorts().back().name != "Drag here to apply function") {
+        return "Pure Function did not expose matching typed pairs and the reserved target";
+    }
+
+    Node *probe = graph.addNode("math.clamp", 620.0f, 120.0f);
+    if (!probe) return "could not create the Pure Function feedback probe";
+    members = parseGroupMembers(group->pstr("members"));
+    members.push_back(probe->id);
+    group->setText("members", formatGroupMembers(members));
+    synchronizePureFunctions(graph);
+    if (graph.canConnect(groupId, scalarPair, probe->id, 0, &why)) {
+        return "a Pure Function output was allowed to feed an internal block";
+    }
+    Node *adc = graph.addNode("dsp.adc", 620.0f, 260.0f);
+    if (adc && isPureFunctionMemberQualified(*adc)) {
+        return "a non-Math block qualified as a Pure Function member";
+    }
+    Node *noise = graph.addNode("dsp.noise", 620.0f, 360.0f);
+    if (!noise || !noise->def || noise->def->category != "Modulation") {
+        return "Noise was not moved out of the Math category";
+    }
+    if (!Registry::instance().byCategory("Pure Function").empty()) {
+        return "Pure Function boundary blocks leaked into the palette";
+    }
+    members = parseGroupMembers(group->pstr("members"));
+    if (adc) members.push_back(adc->id);
+    members.push_back(noise->id);
+    group->setText("members", formatGroupMembers(members));
+    synchronizePureFunctions(graph);
+    members = parseGroupMembers(group->pstr("members"));
+    if ((adc && std::find(members.begin(), members.end(), adc->id) != members.end()) ||
+        std::find(members.begin(), members.end(), noise->id) != members.end()) {
+        return "a non-Math block survived Pure Function membership cleanup";
+    }
+
+    EvalContext ctx;
+    ctx.width = 128;
+    ctx.height = 72;
+    ctx.fps = 60.0f;
+    ctx.duration = 1.0;
+    if (!graph.evaluate(ctx)) return graph.lastError;
+    group = graph.find(groupId);
+    if (!group || group->outputs.size() != 4) {
+        return "Pure Function did not publish one output per typed pair";
+    }
+    const float scalarResult = group->outputs[0].scalar;
+    const Vector3 vectorResult = group->outputs[1].vec3;
+    const Matrix matrixResult = group->outputs[2].matrix;
+    const Color colourResult = group->outputs[3].color;
+    log.line("scalar=" + std::to_string(scalarResult) +
+             " vector=" + std::to_string(vectorResult.x) + "," +
+             std::to_string(vectorResult.y) + "," + std::to_string(vectorResult.z) +
+             " matrix0=" + std::to_string(matrixResult.m0) +
+             " matrix1=" + std::to_string(matrixResult.m1) +
+             " colour=" + std::to_string(colourResult.r) + "," +
+             std::to_string(colourResult.g) + "," + std::to_string(colourResult.b) + "," +
+             std::to_string(colourResult.a));
+    if (std::fabs(scalarResult - 1.25f) > 1.0e-5f ||
+        std::fabs(vectorResult.x - 1.25f) > 1.0e-5f ||
+        std::fabs(vectorResult.y - 0.5f) > 1.0e-5f ||
+        std::fabs(vectorResult.z - 3.0f) > 1.0e-5f ||
+        std::fabs(matrixResult.m0 - 2.0f) > 1.0e-5f ||
+        std::fabs(matrixResult.m1 - 1.0f) > 1.0e-5f ||
+        colourResult.r != 255 || colourResult.g != 255 || colourResult.b != 255 ||
+        colourResult.a != 255) {
+        return "Pure Function components were not unpacked, transformed and repacked";
+    }
+
+    Node *consumer = graph.addNode("math.clamp", 850.0f, 120.0f);
+    if (!consumer || !graph.connect(groupId, scalarPair, consumer->id, 0, &why)) {
+        return "could not attach a Pure Function output consumer: " + why;
+    }
+    const int consumerId = consumer->id;
+    Project project = makeProject("Pure Function", std::move(graph), audioPath);
+    std::string detail;
+    auto loaded = persistSample(log, "52_pure_function", std::move(project), renderer, &detail);
+    if (!loaded) return detail;
+    Node *loadedGroup = loaded->graph.find(groupId);
+    if (!loadedGroup || pureFunctionPairs(*loadedGroup).size() != 4 ||
+        !pureFunctionInput(loaded->graph, *loadedGroup) ||
+        !pureFunctionOutput(loaded->graph, *loadedGroup)) {
+        return "Pure Function schema or boundary blocks did not round trip";
+    }
+
+    // Removing only the output consumer must preserve the pair. Removing the
+    // corresponding input then removes the pair and any paired output links.
+    loaded->graph.disconnectInput(consumerId, 0);
+    pruneDisconnectedPureFunctionPairs(loaded->graph);
+    loadedGroup = loaded->graph.find(groupId);
+    if (!loadedGroup || pureFunctionPairs(*loadedGroup).size() != 4) {
+        return "disconnecting a Pure Function output removed its port pair";
+    }
+    if (!loaded->graph.connect(groupId, scalarPair, consumerId, 0, &why)) {
+        return "could not reattach the Pure Function output consumer: " + why;
+    }
+    loaded->graph.disconnectInput(groupId, scalarPair);
+    pruneDisconnectedPureFunctionPairs(loaded->graph);
+    loadedGroup = loaded->graph.find(groupId);
+    if (!loadedGroup || pureFunctionPairs(*loadedGroup).size() != 3 ||
+        loaded->graph.findInputLink(consumerId, 0) != nullptr) {
+        return "disconnecting a Pure Function input did not remove its paired output";
+    }
+
+    // Scalar functions must remain transparent to the ADC -> DAC planner. The
+    // outer Scalar carrier is forwarded so the inner Math graph runs per sample.
+    Graph audioGraph = makeAudioBridge();
+    Node *audioAdc = nullptr;
+    Node *audioDac = nullptr;
+    for (Node &node : audioGraph.nodes) {
+        if (node.kind == "dsp.adc") audioAdc = &node;
+        if (node.kind == "dsp.dac") audioDac = &node;
+    }
+    Node *audioFunction = audioGraph.addNode(kPureFunctionKind, 180.0f, 160.0f);
+    if (!audioAdc || !audioDac || !audioFunction) {
+        return "could not build the Pure Function audio-rate sample";
+    }
+    Node *audioInput = pureFunctionInput(audioGraph, *audioFunction);
+    Node *audioOutput = pureFunctionOutput(audioGraph, *audioFunction);
+    Node *scale = audioGraph.addNode("math.arithmetic", 360.0f, 160.0f);
+    if (!audioInput || !audioOutput || !scale) {
+        return "the audio-rate Pure Function lost its boundary blocks";
+    }
+    scale->setInt("op", 2);
+    scale->setFloat("bValue", 0.5f);
+    members = parseGroupMembers(audioFunction->pstr("members"));
+    members.push_back(scale->id);
+    audioFunction->setText("members", formatGroupMembers(members));
+    if (!audioGraph.connect(audioInput->id, 0, scale->id, 0, &why) ||
+        !audioGraph.connect(scale->id, 0, audioOutput->id, 0, &why)) {
+        return "could not assemble the audio-rate Pure Function graph: " + why;
+    }
+    const int audioPair =
+        addPureFunctionPair(audioGraph, *audioFunction, PortType::Scalar, "Audio", &why);
+    audioGraph.disconnectInput(audioDac->id, 0);
+    audioGraph.disconnectInput(audioDac->id, 1);
+    if (audioPair < 0 ||
+        !audioGraph.connect(audioAdc->id, 0, audioFunction->id, audioPair, &why) ||
+        !audioGraph.connect(audioFunction->id, audioPair, audioDac->id, 0, &why) ||
+        !audioGraph.connect(audioFunction->id, audioPair, audioDac->id, 1, &why)) {
+        return "could not wire the audio-rate Pure Function: " + why;
+    }
+    const auto tone = makeTone();
+    EvalContext audioCtx;
+    audioCtx.fps = 60.0f;
+    audioCtx.duration = 1.0;
+    audioCtx.audio = tone;
+    audioCtx.audioTime = 1000.0 / 48000.0;
+    audioCtx.frame = 1;
+    audioCtx.time = static_cast<double>(audioCtx.frame) / audioCtx.fps;
+    if (!audioGraph.evaluate(audioCtx)) return audioGraph.lastError;
+    audioDac = audioGraph.find(audioDac->id);
+    const AudioBuffer *rendered =
+        audioDac && audioDac->audioRenderOutput ? audioDac->audioRenderOutput.get() : nullptr;
+    if (!rendered || rendered->channels < 2 || rendered->samples.size() < 2 ||
+        audioGraph.lastAudioRateRegionsEvaluated < 1) {
+        return "the audio-rate Pure Function did not produce a stereo DAC window";
+    }
+    const size_t sourceIndex = static_cast<size_t>(1000) * 2u;
+    const float expectedLeft = tone->samples[sourceIndex] * 0.5f;
+    // Both DAC channels consume the one Scalar function output, so the left
+    // lane is intentionally duplicated rather than preserving ADC channel 1.
+    const float expectedRight = expectedLeft;
+    log.line("audio_region=" + std::to_string(audioGraph.lastAudioRateRegionsEvaluated) +
+             " left=" + std::to_string(rendered->samples[0]) +
+             " right=" + std::to_string(rendered->samples[1]));
+    if (std::fabs(rendered->samples[0] - expectedLeft) > 1.0e-5f ||
+        std::fabs(rendered->samples[1] - expectedRight) > 1.0e-5f) {
+        return "the Scalar Pure Function did not stay transparent to audio-rate processing";
+    }
+    const int audioFunctionId = audioFunction->id;
+    const int audioInputId = audioInput->id;
+    const int audioOutputId = audioOutput->id;
+    audioGraph.removeNode(audioFunctionId);
+    if (audioGraph.find(audioInputId) || audioGraph.find(audioOutputId)) {
+        return "deleting a Pure Function left its scalar boundary blocks behind";
+    }
+    return {};
+}
+
 std::string runAdcDacLiveRewire(Renderer &renderer, SampleLog &log,
                                 const std::string &audioPath) {
     Project project = makeProject("ADC DAC live rewire", makeAudioBridge(), audioPath);
@@ -3327,6 +3568,9 @@ bool runRegressionSampleSuite(Renderer &renderer, const std::string &audioPath,
         {"adc_dac_live_rewire",
          "ADC/DAC rewiring during playback did not invalidate the monitor route",
          runAdcDacLiveRewire},
+        {"pure_function",
+         "Pure Function typed component flow, membership or pair lifecycle was broken",
+         runPureFunction},
     };
 
     bool ok = true;

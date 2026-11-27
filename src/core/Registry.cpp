@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/MorphMask.h"
+#include "core/PureFunction.h"
 #include "dsp/Analysis.h"
 #include "dsp/Dynamics.h"
 #include "render/Geometry.h"
@@ -2032,6 +2033,22 @@ void evalMorphMask(Node &node, EvalContext &ctx, const std::vector<Value> &in,
     out[0] = Value::makeImage(blurred);
 }
 
+void evalPureFunction(Node &node, EvalContext &ctx, const std::vector<Value> &in,
+                      std::vector<Value> &out) {
+    if (!ctx.graph || !evaluatePureFunction(*ctx.graph, node, ctx, in, out)) {
+        out.clear();
+        node.status = "Pure Function has no graph context";
+    }
+}
+
+void evalPureFunctionInput(Node &node, EvalContext &ctx, const std::vector<Value> &in,
+                           std::vector<Value> &out) {
+    (void)node;
+    (void)ctx;
+    (void)in;
+    if (out.empty()) out.push_back(Value::makeScalar(0.0f));
+}
+
 void evalBlend(Node &node, EvalContext &ctx, const std::vector<Value> &in, std::vector<Value> &out) {
     if (!ctx.renderer || !ctx.shaders) return;
     Shader *shader = ctx.shaders->builtin("blend");
@@ -2603,7 +2620,7 @@ void Registry::applySpectrumPreset(Node &node) {
 std::vector<const NodeDef *> Registry::byCategory(const std::string &category) const {
     std::vector<const NodeDef *> result;
     for (const auto &def : definitions_) {
-        if (def.category == category) result.push_back(&def);
+        if (def.paletteVisible && def.category == category) result.push_back(&def);
     }
     return result;
 }
@@ -2611,6 +2628,7 @@ std::vector<const NodeDef *> Registry::byCategory(const std::string &category) c
 std::vector<std::string> Registry::categories() const {
     std::vector<std::string> result;
     for (const auto &def : definitions_) {
+        if (!def.paletteVisible) continue;
         if (std::find(result.begin(), result.end(), def.category) == result.end()) {
             result.push_back(def.category);
         }
@@ -3136,11 +3154,11 @@ void Registry::registerBuiltins() {
         add(std::move(def));
     }
     {
-        // Noise takes no Audio/Analysis input, so it belongs with the Math
-        // generators even though it started in DSP.
+        // Noise depends on implicit time/random state, so it is a signal
+        // generator rather than a referentially pure Math operation.
         NodeDef def;
         def.kind = "dsp.noise";
-        def.category = "Math";
+        def.category = "Modulation";
         def.label = "Noise";
         def.description = "Value, sample-and-hold or pink-ish noise as a 0..1 control signal.";
         def.outputs = {PortDesc{"Value", PortType::Scalar}};
@@ -3667,6 +3685,35 @@ void Registry::registerBuiltins() {
         add(std::move(def));
     }
 
+    // ---- Pure Function boundary -----------------------------------------
+    {
+        NodeDef def;
+        def.kind = kPureFunctionInputKind;
+        def.category = "Pure Function";
+        def.label = "Input";
+        def.description =
+            "Pure Function scalar argument. Each component of every external typed pair is "
+            "presented here in turn.";
+        def.outputs = {PortDesc{"Value", PortType::Scalar, "current component"}};
+        def.params = {makeIntParam("owner", "Owner", 0, 0, 1000000, "Internal")};
+        def.evaluate = evalPureFunctionInput;
+        def.paletteVisible = false;
+        add(std::move(def));
+    }
+    {
+        NodeDef def;
+        def.kind = kPureFunctionOutputKind;
+        def.category = "Pure Function";
+        def.label = "Output";
+        def.description =
+            "Pure Function scalar result. The container repacks this value into the matching "
+            "external typed output.";
+        def.inputs = {PortDesc{"Value", PortType::Scalar, "function result"}};
+        def.params = {makeIntParam("owner", "Owner", 0, 0, 1000000, "Internal")};
+        def.paletteVisible = false;
+        add(std::move(def));
+    }
+
     // ---- Sorting ---------------------------------------------------------
     {
         NodeDef def;
@@ -3703,6 +3750,27 @@ void Registry::registerBuiltins() {
             makeParam("spacing", "Spacing", 22.0f, 4.0f, 80.0f, 1.0f, "Layout"),
             makeIntParam("depthTolerance", "Depth tolerance", 0, 0, 16, "Layout"),
         };
+        add(std::move(def));
+    }
+    {
+        NodeDef def;
+        def.kind = kPureFunctionKind;
+        def.category = "Sorting";
+        def.label = "Pure Function";
+        def.description =
+            "A typed, acyclic Math container. Drag a Scalar, Vector, Matrix or Color output "
+            "onto its reserved port to add a matching input/output pair. Each component runs "
+            "through the internal Input -> Math -> Output graph and is repacked into the "
+            "corresponding output. Only Math blocks can join; feedback links are rejected.";
+        def.params = {
+            makeTextParam("members", "Members", "", "Group"),
+            makeTextParam("ports", "Ports", "", "Internal"),
+            makeIntParam("portSequence", "Port sequence", 1, 1, 1000000, "Internal"),
+            makeParam("padding", "Padding", 26.0f, 6.0f, 80.0f, 1.0f, "Layout"),
+            makeParam("spacing", "Spacing", 22.0f, 4.0f, 80.0f, 1.0f, "Layout"),
+            makeIntParam("depthTolerance", "Depth tolerance", 0, 0, 16, "Layout"),
+        };
+        def.evaluate = evalPureFunction;
         add(std::move(def));
     }
 }

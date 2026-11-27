@@ -7,6 +7,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/PureFunction.h"
+
 namespace pf {
 
 namespace {
@@ -168,7 +170,7 @@ std::vector<GroupSlot> groupLayerOrder(const Graph &graph, const std::vector<int
         if (slotOf.find(id) != slotOf.end()) continue;
         const Node *node = graph.find(id);
         if (!node) continue;
-        if (node->kind == "sort.group") continue;  // no nested groups
+        if (isGroupContainer(*node)) continue;  // no nested containers
         slotOf[id] = static_cast<int>(slots.size());
         GroupSlot slot;
         slot.id = id;
@@ -238,7 +240,7 @@ std::vector<GroupSlot> groupLayerOrder(const Graph &graph, const std::vector<int
                 continue;
             }
             const Node *node = graph.find(id);
-            if (node && node->kind == "sort.group") continue;
+            if (node && isGroupContainer(*node)) continue;
             const auto nextOut = outgoing.find(id);
             if (nextOut != outgoing.end()) enqueueOutside(nextOut->second);
             const auto nextIn = incoming.find(id);

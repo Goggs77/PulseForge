@@ -14,6 +14,7 @@ namespace pf {
 
 class Renderer;
 class ShaderLibrary;
+class Graph;
 
 // Per-frame state handed to every block while the graph is evaluated.
 struct EvalContext {
@@ -48,6 +49,7 @@ struct EvalContext {
 
     Renderer *renderer = nullptr;
     ShaderLibrary *shaders = nullptr;
+    Graph *graph = nullptr;
     AnalysisPtr analysis;
     AudioPtr audio;
     std::string projectDir;
@@ -91,6 +93,9 @@ struct NodeDef {
     std::vector<Param> params;
     NodeEvalFn evaluate = nullptr;
     bool isSink = false;
+    // Internal boundary/support blocks are addressable by saved projects and
+    // the graph, but are not offered in the block palette.
+    bool paletteVisible = true;
 };
 
 class Node {

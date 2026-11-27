@@ -7,6 +7,7 @@
 #include <string>
 
 #include "core/MorphMask.h"
+#include "core/PureFunction.h"
 #include "core/Registry.h"
 #include "dsp/Analysis.h"
 #include "export/FFmpeg.h"
@@ -30,6 +31,10 @@ float px(float pixels) { return ui::s(pixels); }
 float labelWidthFor(Rectangle cursor) { return cursor.width < ui::s(300.0f) ? ui::s(92.0f) : kLabelWidth(); }
 
 bool inspectorParamVisible(const Node &node, const Param &param) {
+    if (isPureFunctionBoundary(node) && param.key == "owner") return false;
+    if (isPureFunction(node) && (param.key == "ports" || param.key == "portSequence")) {
+        return false;
+    }
     if (node.kind != "mod.ringbuffer") return true;
     if (param.key == "size") return !node.runsAudioRate;
     if (param.key == "sizeSeconds") return node.runsAudioRate;
@@ -1009,13 +1014,16 @@ void drawInspector(UiState &state, Rectangle bounds) {
     }
 
     cursor.y += px(4.0f);
-    if (ui::button(Rectangle{cursor.x, cursor.y, cursor.width, px(26.0f)}, "Delete block")) {
-        deleteSelectedNode(state);
-        ui::endScroll();
-        finishInspectorScroll(state, view, cursor.y);
-        return;
+    if (!isPureFunctionBoundary(*node)) {
+        if (ui::button(Rectangle{cursor.x, cursor.y, cursor.width, px(26.0f)},
+                       "Delete block")) {
+            deleteSelectedNode(state);
+            ui::endScroll();
+            finishInspectorScroll(state, view, cursor.y);
+            return;
+        }
+        cursor.y += px(32.0f);
     }
-    cursor.y += px(32.0f);
     ui::endScroll();
     finishInspectorScroll(state, view, cursor.y);
 }

@@ -54,6 +54,18 @@ Value convertValue(const Value &source, PortType target) {
     if (target == PortType::Vec4 && source.type == PortType::Vec3) {
         return Value::makeVec4(Vector4{source.vec3.x, source.vec3.y, source.vec3.z, 0.0f});
     }
+    if (target == PortType::Vec4 && source.type == PortType::Color) {
+        return Value::makeVec4(Vector4{source.color.r / 255.0f, source.color.g / 255.0f,
+                                       source.color.b / 255.0f, source.color.a / 255.0f});
+    }
+    if (target == PortType::Color && source.type == PortType::Vec4) {
+        const auto channel = [](float value) {
+            return static_cast<unsigned char>(
+                std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+        };
+        return Value::makeColor(Color{channel(source.vec4.x), channel(source.vec4.y),
+                                      channel(source.vec4.z), channel(source.vec4.w)});
+    }
     return Value{};
 }
 

@@ -77,6 +77,7 @@ fixture path.
 | `amount_vca_semantics` | Amount is dry/wet mix, Gain is dB, Curve blends cbrt, and step 1 quantizes to {-1, 0, 1} |
 | `amount_vca_migration` | Version 1 Amount / VCA parameters migrate to version 2 semantics |
 | `adc_dac_live_rewire` | ADC/DAC graph edits change the monitor route without requiring stop/play |
+| `pure_function` | Typed component lanes, pair lifecycle, acyclic boundaries, project round trip and audio-rate Scalar flow stay consistent |
 
 The main self test still exercises editor-only lifecycle behaviour that cannot be
 serialized as a graph, including Self Reference invalidation, transport ownership,

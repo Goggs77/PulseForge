@@ -49,6 +49,9 @@ struct CanvasState {
     bool draggingLink = false;
     int linkFromNode = -1;
     int linkFromPort = -1;
+    // Reverse apply-drags start on an SDT input and can create a Pure Function
+    // output pair when released on its reserved target.
+    bool linkReverse = false;
 
     // A block's live content can own the mouse (the Signal Filter's pivot).
     int hoveredVisualNode = -1;

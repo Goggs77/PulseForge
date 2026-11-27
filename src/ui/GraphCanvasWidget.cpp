@@ -9,6 +9,7 @@
 #include "core/GraphPlacement.h"
 #include "core/Registry.h"
 #include "core/Profile.h"
+#include "core/PureFunction.h"
 #include "core/Snapping.h"
 #include "core/Sorting.h"
 #include "render/Palette.h"
@@ -26,6 +27,7 @@ float headerHeight() { return ui::sWorld(26.0f); }
 float portRowHeight() { return ui::sWorld(18.0f); }
 float portDotRadius() { return ui::sWorld(6.0f); }
 float footerHeight() { return ui::sWorld(18.0f); }
+float groupHeaderHeight();
 
 float nodeTotalHeight(const Node &node) {
     const float rows = std::max(1.0f, std::max(static_cast<float>(node.inputPorts().size()),
@@ -49,7 +51,7 @@ Vector2 snapBlockPosition(const Graph &graph, const Node &moving, Vector2 desire
     const float width = nodeWidth();
     const float height = nodeTotalHeight(moving);
     std::unordered_set<int> excluded;
-    if (moving.kind == "sort.group") {
+    if (isGroupContainer(moving)) {
         const std::vector<int> members = groupMembersOf(moving);
         excluded.insert(members.begin(), members.end());
     }
@@ -104,13 +106,24 @@ float footerFraction(const Node &node) {
     return footerHeight() / nodeTotalHeight(node);
 }
 
-Vector2 inputPortPosition(Rectangle box, const Node &node, int index) {
+Vector2 inputPortPosition(Rectangle box, const Node &node, int index, float zoom = 0.0f) {
+    if (isPureFunction(node)) {
+        const float scale = zoom > 0.0f ? zoom : 1.0f;
+        const float top = box.y + groupHeaderHeight() * scale + ui::sWorld(5.0f) * scale;
+        return Vector2{box.x, top + portRowHeight() * scale * (static_cast<float>(index) + 0.5f)};
+    }
     const float y = box.y + box.height * (headerFraction(node) +
                                           rowFraction(node) * (static_cast<float>(index) + 0.5f));
     return Vector2{box.x, y};
 }
 
-Vector2 outputPortPosition(Rectangle box, const Node &node, int index) {
+Vector2 outputPortPosition(Rectangle box, const Node &node, int index, float zoom = 0.0f) {
+    if (isPureFunction(node)) {
+        const float scale = zoom > 0.0f ? zoom : 1.0f;
+        const float top = box.y + groupHeaderHeight() * scale + ui::sWorld(5.0f) * scale;
+        return Vector2{box.x + box.width,
+                       top + portRowHeight() * scale * (static_cast<float>(index) + 0.5f)};
+    }
     // Outputs are aligned to the bottom of the port area, so the block's live
     // content below them does not push them around.
     const float y = box.y + box.height * (headerFraction(node) + portAreaFraction(node) -
@@ -119,7 +132,10 @@ Vector2 outputPortPosition(Rectangle box, const Node &node, int index) {
 }
 
 // Radius of a port dot as a fraction of the block width.
-float portRadius(const Rectangle &box) { return box.width * (portDotRadius() / nodeWidth()); }
+float portRadius(const Rectangle &box, float zoom = 0.0f) {
+    const float scale = zoom > 0.0f ? zoom : box.width / nodeWidth();
+    return portDotRadius() * scale;
+}
 
 void drawBezier(Vector2 from, Vector2 to, Color color, float thickness) {
     const float handle = std::clamp(std::fabs(to.x - from.x) * 0.5f, 30.0f, 160.0f);
@@ -156,7 +172,7 @@ Color kindAccent(const std::string &category) {
 // ---------------------------------------------------------------------------
 
 bool isSortingNode(const Node &node) { return node.def && node.def->category == "Sorting"; }
-bool isGroupNode(const Node &node) { return node.kind == "sort.group"; }
+bool isGroupNode(const Node &node) { return isGroupContainer(node); }
 
 float groupHeaderHeight() { return ui::sWorld(26.0f); }
 float groupPadding(const Node &group) {
@@ -166,8 +182,23 @@ float groupSpacing(const Node &group) {
     return ui::sWorld(std::max(4.0f, group.pfloat("spacing", 22.0f)));
 }
 
+float pureFunctionPortRows(const Node &group) {
+    if (!isPureFunction(group)) return 0.0f;
+    return static_cast<float>(std::max(group.inputPorts().size(), group.outputPorts().size()));
+}
+
+float groupPortBandHeight(const Node &group) {
+    if (!isPureFunction(group)) return groupHeaderHeight();
+    return groupHeaderHeight() + pureFunctionPortRows(group) * portRowHeight() + ui::sWorld(10.0f);
+}
+
 std::vector<int> groupMembersOf(const Node &group) {
     return parseGroupMembers(group.pstr("members"));
+}
+
+bool groupAcceptsNode(const Node &group, const Node &node) {
+    if (isGroupNode(node) || isPureFunctionBoundary(node)) return false;
+    return isPureFunction(group) ? isPureFunctionMemberQualified(node) : true;
 }
 
 // Layer key of one canvas element. A block layers by its own id, which is the
@@ -228,13 +259,13 @@ Rectangle groupFrame(const Graph &graph, const Node &group) {
     if (columns <= 0) {
         // An empty group stays a sensible drop target.
         return Rectangle{group.x, group.y, nodeWidth() * 1.7f,
-                         groupHeaderHeight() + padding * 2.0f + ui::sWorld(56.0f)};
+                         groupPortBandHeight(group) + padding * 2.0f + ui::sWorld(56.0f)};
     }
     float tallest = 0.0f;
     for (const float height : columnHeights) tallest = std::max(tallest, height - spacing);
     const float width = padding * 2.0f + static_cast<float>(columns) * nodeWidth() +
                         static_cast<float>(columns - 1) * spacing;
-    const float height = groupHeaderHeight() + padding + tallest + padding;
+    const float height = groupPortBandHeight(group) + padding + tallest + padding;
     return Rectangle{group.x, group.y, width, height};
 }
 
@@ -244,7 +275,7 @@ void layoutGroup(Graph &graph, Node &group) {
     const std::vector<GroupSlot> slots = groupSlots(graph, group);
     if (slots.empty()) return;
     const float originX = group.x + groupPadding(group);
-    const float originY = group.y + groupHeaderHeight() + groupPadding(group);
+    const float originY = group.y + groupPortBandHeight(group) + groupPadding(group);
     const float spacing = groupSpacing(group);
     std::vector<float> columnY;
     for (const GroupSlot &slot : slots) {
@@ -263,6 +294,8 @@ void layoutGroup(Graph &graph, Node &group) {
 // group or an id claimed by an earlier group is dropped). A group whose member
 // is being dragged is skipped so the drag follows the mouse.
 void syncGroups(Graph &graph, int draggingNode) {
+    synchronizePureFunctions(graph);
+    pruneDisconnectedPureFunctionPairs(graph);
     std::unordered_set<int> claimed;
     for (Node &group : graph.nodes) {
         if (!isGroupNode(group)) continue;
@@ -272,7 +305,14 @@ void syncGroups(Graph &graph, int draggingNode) {
         bool changed = false;
         for (const int id : members) {
             const Node *member = graph.find(id);
-            if (!member || isGroupNode(*member) || !claimed.insert(id).second) {
+            const bool boundaryMember =
+                member && isPureFunction(group) && isPureFunctionBoundary(*member) &&
+                member->pint("owner", 0) == group.id;
+            const bool qualified =
+                member && (isPureFunction(group) ? (boundaryMember ||
+                                                    isPureFunctionMemberQualified(*member))
+                                                  : !isGroupNode(*member));
+            if (!member || !qualified || !claimed.insert(id).second) {
                 changed = true;
                 continue;
             }
@@ -305,7 +345,11 @@ int groupAtPoint(const Graph &graph, Vector2 point, int excludeId) {
 // true when a membership list changed.
 bool updateGroupMembership(Graph &graph, int nodeId, int targetGroupId) {
     const Node *dropped = graph.find(nodeId);
-    if (!dropped || isGroupNode(*dropped)) return false;
+    if (!dropped || isGroupNode(*dropped) || isPureFunctionBoundary(*dropped)) return false;
+    const Node *target = targetGroupId > 0 ? graph.find(targetGroupId) : nullptr;
+    if (target && isPureFunction(*target) && !isPureFunctionMemberQualified(*dropped)) {
+        return false;
+    }
     bool changed = false;
     for (Node &group : graph.nodes) {
         if (!isGroupNode(group) || group.id == nodeId) continue;
@@ -315,6 +359,7 @@ bool updateGroupMembership(Graph &graph, int nodeId, int targetGroupId) {
         const bool wanted = group.id == targetGroupId;
         if (member == wanted) continue;
         if (wanted) {
+            if (isPureFunction(group) && !isPureFunctionMemberQualified(*dropped)) continue;
             members.push_back(nodeId);
         } else {
             members.erase(found);
@@ -323,6 +368,7 @@ bool updateGroupMembership(Graph &graph, int nodeId, int targetGroupId) {
         changed = true;
     }
     if (changed) {
+        synchronizePureFunctions(graph);
         for (Node &group : graph.nodes) {
             if (isGroupNode(group)) layoutGroup(graph, group);
         }
@@ -502,6 +548,59 @@ void drawGroupFrame(UiState &state, const Node &group, const CanvasView &canvas,
     ui::drawTextClipped(
         Rectangle{box.x + 10.0f * view.zoom, box.y, box.width - 20.0f * view.zoom, header}, title,
         ui::pixelText(12.5f * view.zoom), colours.ink, ui::Align::Left, true);
+
+    if (isPureFunction(group)) {
+        for (size_t i = 0; i < group.inputPorts().size(); ++i) {
+            const PortDesc &port = group.inputPorts()[i];
+            const Vector2 position =
+                inputPortPosition(box, group, static_cast<int>(i), view.zoom);
+            const bool reserved = port.type == PortType::None;
+            const bool connected = graph.findInputLink(group.id, static_cast<int>(i)) != nullptr;
+            const bool nearby =
+                state.canvas.hoveredPortNode == group.id &&
+                state.canvas.hoveredPortIndex == static_cast<int>(i) &&
+                state.canvas.hoveredPortIsInput;
+            DrawCircleV(position, portRadius(box, view.zoom),
+                        reserved ? (nearby ? t.accent : t.panelRaised)
+                                 : (connected ? portTypeColor(port.type)
+                                              : palette::modulate(t.panelAlt, 0.9f)));
+            DrawCircleLinesV(position, portRadius(box, view.zoom),
+                             reserved && nearby ? t.accent : portTypeColor(port.type));
+            if (view.zoom > 0.55f) {
+                ui::drawTextClipped(
+                    Rectangle{position.x + 10.0f * view.zoom,
+                              position.y - portRowHeight() * 0.5f * view.zoom,
+                              box.width * 0.46f, portRowHeight() * view.zoom},
+                    port.name.c_str(), ui::pixelText(10.0f * view.zoom),
+                    reserved ? t.accent : t.text);
+            }
+        }
+        for (size_t i = 0; i < group.outputPorts().size(); ++i) {
+            const PortDesc &port = group.outputPorts()[i];
+            const Vector2 position =
+                outputPortPosition(box, group, static_cast<int>(i), view.zoom);
+            const bool connected = [&]() {
+                for (const Link &link : graph.links) {
+                    if (link.fromNode == group.id && link.fromPort == static_cast<int>(i)) {
+                        return true;
+                    }
+                }
+                return false;
+            }();
+            DrawCircleV(position, portRadius(box, view.zoom),
+                        connected ? portTypeColor(port.type)
+                                  : palette::modulate(t.panelAlt, 0.9f));
+            DrawCircleLinesV(position, portRadius(box, view.zoom), portTypeColor(port.type));
+            if (view.zoom > 0.55f) {
+                ui::drawTextClipped(
+                    Rectangle{position.x - 10.0f * view.zoom - box.width * 0.46f,
+                              position.y - portRowHeight() * 0.5f * view.zoom,
+                              box.width * 0.46f, portRowHeight() * view.zoom},
+                    port.name.c_str(), ui::pixelText(10.0f * view.zoom), t.text,
+                    ui::Align::Right);
+            }
+        }
+    }
 }
 
 // One block's frame: body, header, title, border, ports, labels and badge.
@@ -612,12 +711,12 @@ void drawCanvasControlLayer(UiState &state, Rectangle bounds) {
             Rectangle{canvas.toScreen(Vector2{fromBox.x, fromBox.y}).x,
                       canvas.toScreen(Vector2{fromBox.x, fromBox.y}).y, fromBox.width * view.zoom,
                       fromBox.height * view.zoom},
-            *from, link.fromPort);
+            *from, link.fromPort, view.zoom);
         const Vector2 toScreen = inputPortPosition(
             Rectangle{canvas.toScreen(Vector2{toBox.x, toBox.y}).x,
                       canvas.toScreen(Vector2{toBox.x, toBox.y}).y, toBox.width * view.zoom,
                       toBox.height * view.zoom},
-            *to, link.toPort);
+            *to, link.toPort, view.zoom);
         const PortType type = (link.fromPort >= 0 &&
                                link.fromPort < static_cast<int>(from->outputPorts().size()))
                                   ? from->outputPorts()[static_cast<size_t>(link.fromPort)].type
@@ -644,7 +743,11 @@ void drawCanvasControlLayer(UiState &state, Rectangle bounds) {
             const Rectangle draggedBox = nodeBounds(graph, *dragged);
             const Vector2 centre{draggedBox.x + draggedBox.width * 0.5f,
                                  draggedBox.y + draggedBox.height * 0.5f};
-            dropTarget = groupAtPoint(graph, centre, dragged->id);
+            const int target = groupAtPoint(graph, centre, dragged->id);
+            const Node *targetGroup = graph.find(target);
+            if (targetGroup && groupAcceptsNode(*targetGroup, *dragged)) {
+                dropTarget = target;
+            }
         }
     }
     std::vector<const Node *> order;
@@ -831,16 +934,14 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
     if (inside) {
         for (auto it = graph.nodes.rbegin(); it != graph.nodes.rend(); ++it) {
             Node &node = *it;
-            // A group frame is only hit where no block sits; the fallback pass
-            // below picks it up once every block has been tried.
-            if (isGroupNode(node)) continue;
             const Rectangle world = nodeBounds(graph, node);
             const Rectangle box{worldToScreen(Vector2{world.x, world.y}).x,
                                 worldToScreen(Vector2{world.x, world.y}).y, world.width * view.zoom,
                                 world.height * view.zoom};
             for (size_t i = 0; i < node.inputPorts().size(); ++i) {
-                const Vector2 position = inputPortPosition(box, node, static_cast<int>(i));
-                if (ui::distance(position, mouse) < portRadius(box) + 4.0f) {
+                const Vector2 position =
+                    inputPortPosition(box, node, static_cast<int>(i), view.zoom);
+                if (ui::distance(position, mouse) < portRadius(box, view.zoom) + 4.0f) {
                     state.canvas.hoveredPortNode = node.id;
                     state.canvas.hoveredPortIndex = static_cast<int>(i);
                     state.canvas.hoveredPortIsInput = true;
@@ -850,8 +951,9 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
             }
             if (overPort) break;
             for (size_t i = 0; i < node.outputPorts().size(); ++i) {
-                const Vector2 position = outputPortPosition(box, node, static_cast<int>(i));
-                if (ui::distance(position, mouse) < portRadius(box) + 4.0f) {
+                const Vector2 position =
+                    outputPortPosition(box, node, static_cast<int>(i), view.zoom);
+                if (ui::distance(position, mouse) < portRadius(box, view.zoom) + 4.0f) {
                     state.canvas.hoveredPortNode = node.id;
                     state.canvas.hoveredPortIndex = static_cast<int>(i);
                     state.canvas.hoveredPortIsInput = false;
@@ -860,6 +962,9 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
                 }
             }
             if (overPort) break;
+            // Group bodies are only hit in the fallback pass below once every
+            // block has been tried; their semantic ports were checked above.
+            if (isGroupNode(node)) continue;
             // Blocks with an interactive pivot (Signal Filter) claim the mouse
             // over their live content before the node drag does.
             if (nodeVisualHasPivot(node)) {
@@ -939,6 +1044,19 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
                 state.canvas.draggingLink = true;
                 state.canvas.linkFromNode = state.canvas.hoveredPortNode;
                 state.canvas.linkFromPort = state.canvas.hoveredPortIndex;
+                state.canvas.linkReverse = false;
+            } else if (overPort && state.canvas.hoveredPortNode > 0 &&
+                       state.canvas.hoveredPortIsInput) {
+                const Node *node = graph.find(state.canvas.hoveredPortNode);
+                const int port = state.canvas.hoveredPortIndex;
+                if (node && port >= 0 &&
+                    port < static_cast<int>(node->inputPorts().size()) &&
+                    isPureFunctionSdt(node->inputPorts()[static_cast<size_t>(port)].type)) {
+                    state.canvas.draggingLink = true;
+                    state.canvas.linkFromNode = state.canvas.hoveredPortNode;
+                    state.canvas.linkFromPort = port;
+                    state.canvas.linkReverse = true;
+                }
             } else if (state.canvas.hoveredVisualNode > 0) {
                 // Pivot drag inside the block: move the parameter, not the block.
                 Node *node = graph.find(state.canvas.hoveredVisualNode);
@@ -968,15 +1086,67 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
             if (state.canvas.draggingLink) {
                 if (state.canvas.hoveredPortNode > 0 && state.canvas.hoveredPortIsInput) {
                     std::string why;
-                    if (!graph.connect(state.canvas.linkFromNode, state.canvas.linkFromPort,
-                                       state.canvas.hoveredPortNode, state.canvas.hoveredPortIndex,
-                                       &why)) {
-                        setStatus(state, why, true);
+                    Node *target = graph.find(state.canvas.hoveredPortNode);
+                    const bool applyTarget =
+                        target && isPureFunction(*target) &&
+                        state.canvas.hoveredPortIndex ==
+                            static_cast<int>(target->inputPorts().size()) - 1;
+                    int pairIndex = -1;
+                    bool connected = false;
+                    if (state.canvas.linkReverse) {
+                        Node *destination = graph.find(state.canvas.linkFromNode);
+                        if (applyTarget && destination && state.canvas.linkFromPort >= 0 &&
+                            state.canvas.linkFromPort <
+                                static_cast<int>(destination->inputPorts().size())) {
+                            const PortDesc &destinationPort =
+                                destination->inputPorts()[static_cast<size_t>(
+                                    state.canvas.linkFromPort)];
+                            pairIndex = addPureFunctionPair(
+                                graph, *target, destinationPort.type, destinationPort.name, &why);
+                            connected =
+                                pairIndex >= 0 &&
+                                graph.connect(target->id, pairIndex, destination->id,
+                                              state.canvas.linkFromPort, &why);
+                            if (!connected && pairIndex >= 0) {
+                                removePureFunctionPair(graph, *target,
+                                                       static_cast<size_t>(pairIndex));
+                            }
+                        }
+                    } else if (applyTarget) {
+                        const Node *source = graph.find(state.canvas.linkFromNode);
+                        if (!source || state.canvas.linkFromPort < 0 ||
+                            state.canvas.linkFromPort >=
+                                static_cast<int>(source->outputPorts().size())) {
+                            why = "the dragged port no longer exists";
+                        } else {
+                            const PortDesc &sourcePort =
+                                source->outputPorts()[static_cast<size_t>(
+                                    state.canvas.linkFromPort)];
+                            pairIndex = addPureFunctionPair(graph, *target, sourcePort.type,
+                                                           sourcePort.name, &why);
+                        }
+                        connected =
+                            pairIndex >= 0 &&
+                            graph.connect(state.canvas.linkFromNode,
+                                          state.canvas.linkFromPort, target->id, pairIndex,
+                                          &why);
+                        if (!connected && pairIndex >= 0) {
+                            removePureFunctionPair(graph, *target,
+                                                   static_cast<size_t>(pairIndex));
+                        }
                     } else {
+                        connected = graph.connect(
+                            state.canvas.linkFromNode, state.canvas.linkFromPort,
+                            state.canvas.hoveredPortNode, state.canvas.hoveredPortIndex, &why);
+                    }
+                    if (!connected && !why.empty()) {
+                        setStatus(state, why, true);
+                    } else if (connected) {
                         state.project.dirty = true;
                     }
                 }
                 state.canvas.draggingLink = false;
+                state.canvas.linkReverse = false;
             }
             // A dropped block joins the group under it, or leaves the group it
             // was in; the group then re-arranges its members.
@@ -1027,8 +1197,35 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
         // right click on a link removes it; right click on an input disconnects
         if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
             if (state.canvas.hoveredPortNode > 0 && state.canvas.hoveredPortIsInput) {
-                graph.disconnectInput(state.canvas.hoveredPortNode, state.canvas.hoveredPortIndex);
-                state.project.dirty = true;
+                Node *node = graph.find(state.canvas.hoveredPortNode);
+                if (node && isPureFunction(*node) &&
+                    state.canvas.hoveredPortIndex >= 0 &&
+                    state.canvas.hoveredPortIndex <
+                        static_cast<int>(node->inputPorts().size()) - 1) {
+                    if (removePureFunctionPair(
+                            graph, *node,
+                            static_cast<size_t>(state.canvas.hoveredPortIndex))) {
+                        state.project.dirty = true;
+                    }
+                } else if (node) {
+                    graph.disconnectInput(node->id, state.canvas.hoveredPortIndex);
+                    state.project.dirty = true;
+                }
+            } else if (state.canvas.hoveredPortNode > 0 &&
+                       !state.canvas.hoveredPortIsInput) {
+                // Removing an output consumer never changes a Pure Function's
+                // paired input/output schema.
+                const size_t before = graph.links.size();
+                graph.links.erase(
+                    std::remove_if(graph.links.begin(), graph.links.end(),
+                                   [&](const Link &link) {
+                                       return link.fromNode ==
+                                                  state.canvas.hoveredPortNode &&
+                                              link.fromPort ==
+                                                  state.canvas.hoveredPortIndex;
+                                   }),
+                    graph.links.end());
+                if (graph.links.size() != before) state.project.dirty = true;
             } else if (state.canvas.hoveredNode > 0) {
                 selectNode(state, state.canvas.hoveredNode);
             }
@@ -1036,14 +1233,30 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
     }
 
     if (state.canvas.draggingLink) {
-        const Node *from = graph.find(state.canvas.linkFromNode);
-        if (from) {
-            const Rectangle box = nodeBounds(graph, *from);
+        const Node *portNode = graph.find(state.canvas.linkFromNode);
+        if (portNode) {
+            const Rectangle box = nodeBounds(graph, *portNode);
             const Vector2 origin = worldToScreen(Vector2{box.x, box.y});
             const Rectangle screenBox{origin.x, origin.y, box.width * view.zoom, box.height * view.zoom};
-            const Vector2 start = outputPortPosition(screenBox, *from, state.canvas.linkFromPort);
-            const PortType type = from->outputPorts()[static_cast<size_t>(state.canvas.linkFromPort)].type;
-            drawBezier(start, mouse, palette::withAlpha(portTypeColor(type), 0.9f), 2.5f);
+            if (state.canvas.linkReverse) {
+                const Vector2 start =
+                    inputPortPosition(screenBox, *portNode, state.canvas.linkFromPort,
+                                      view.zoom);
+                const PortType type =
+                    portNode->inputPorts()[static_cast<size_t>(
+                        state.canvas.linkFromPort)].type;
+                drawBezier(start, mouse,
+                           palette::withAlpha(portTypeColor(type), 0.9f), 2.5f);
+            } else {
+                const Vector2 start =
+                    outputPortPosition(screenBox, *portNode, state.canvas.linkFromPort,
+                                       view.zoom);
+                const PortType type =
+                    portNode->outputPorts()[static_cast<size_t>(
+                        state.canvas.linkFromPort)].type;
+                drawBezier(start, mouse,
+                           palette::withAlpha(portTypeColor(type), 0.9f), 2.5f);
+            }
         }
     }
 
@@ -1070,8 +1283,13 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
             const int index = state.canvas.hoveredPortIndex;
             if (index >= 0 && index < static_cast<int>(ports.size())) {
                 char text[160];
-                std::snprintf(text, sizeof(text), "%s : %s", ports[static_cast<size_t>(index)].name.c_str(),
-                              portTypeName(ports[static_cast<size_t>(index)].type));
+                const PortDesc &port = ports[static_cast<size_t>(index)];
+                if (port.type == PortType::None) {
+                    std::snprintf(text, sizeof(text), "%s : any SDT", port.name.c_str());
+                } else {
+                    std::snprintf(text, sizeof(text), "%s : %s", port.name.c_str(),
+                                  portTypeName(port.type));
+                }
                 ui::drawText(Rectangle{mouse.x + 14.0f, mouse.y - 6.0f, 240.0f, 20.0f}, text, 12.0f,
                              t.text);
             }
@@ -1082,6 +1300,11 @@ void drawGraphCanvas(UiState &state, Rectangle bounds) {
 
 void deleteSelectedNode(UiState &state) {
     if (state.selectedNode <= 0) return;
+    const Node *node = state.project.graph.find(state.selectedNode);
+    if (node && isPureFunctionBoundary(*node)) {
+        setStatus(state, "Pure Function boundary blocks cannot be deleted", true);
+        return;
+    }
     state.project.graph.removeNode(state.selectedNode);
     selectNode(state, -1);
     state.project.dirty = true;

@@ -171,6 +171,10 @@ migrates version 1 linear gain, Amount above 1 and the retired Curve exponent.
 Schema version 3 stores metadata-driven Shader port indexes; version 1/2 Shader
 links are first mapped from legacy inferred ports to metadata bindings by stable
 binding name.
+The Pure Function sample checks typed Scalar/Vector/Matrix/Color component
+lane expansion and repacking, the reserved pair schema, Math-only membership,
+pair-removal side effects, project round trips, feedback rejection, Noise's
+Modulation category and Scalar audio-rate transparency through ADC/DAC.
 An ADC/DAC rewire sample verifies the monitor route key changes when a
 passthrough bridge becomes a processed path and that the same-frame DAC window
 is invalidated by the compiled-region topology hash. The Sorting check
@@ -294,7 +298,8 @@ docs         rendering notes and the README overlay image
   keep `Project::resetToDefault` on the current kinds. `shader.pass` ->
   `render.spectrum` / `render.shader` is the reference example.
 - Ports: types are checked by `portTypeCompatible` (Vec2 widens to Vec3/Vec4 with
-  zero fill). A node's effective ports are `Node::inputPorts()/outputPorts()`;
+  zero fill; Color and Vec4 interchange by normalizing/quantizing channels). A
+  node's effective ports are `Node::inputPorts()/outputPorts()`;
   blocks whose ports follow their configuration store them in
   `Node::dynamicInputs`. A `PortDesc::key` is a stable binding identity when the
   visible `name` can be customised; link remapping compares keys before names.
@@ -488,10 +493,12 @@ docs         rendering notes and the README overlay image
   block body so nothing can spill out.
 - New categories need nothing beyond `def.category`: the palette, its captions
   and the graph accent colour are generated from the registry ("Debug" is the
-  most recent addition).
-- **Sorting** (`sort.sticky`, `sort.group`) is drawn by the canvas instead of
-  the generic block path: both blocks have no ports and no evaluate, they shade
-  as greyscale cards that contrast against the theme - a light card with deep
+  most recent public addition). `NodeDef::paletteVisible` hides internal support
+  blocks such as Pure Function Input/Output from palette enumeration.
+- **Sorting** (`sort.sticky`, `sort.group`, `sort.pure_function`) is drawn by
+  the canvas instead of the generic block path: Sticky/Group have no ports while
+  Pure Function has semantic typed ports and evaluates its child Math graph.
+  They shade as greyscale cards that contrast against the theme - a light card with deep
   grey ink on the dark theme, a dark card with light grey ink on the light
   theme - and they never show the "category + ms" footer. A Group keeps the
   translucent container look (a quarter-transparent heading over a
@@ -521,6 +528,24 @@ docs         rendering notes and the README overlay image
   depths (`band = depth / (tolerance + 1)`, bands compacted into columns): a
   quantised merge, never a transitive one, or every depth in a chain would
   collapse into the first layer.
+- **Pure Function** lives in `core/PureFunction` and is the only Group-derived
+  block with graph semantics. Its permanent `pure.input`/`pure.output` blocks
+  are Scalar-only and hidden from the palette; `Input` exposes one output and
+  `Output` is an input-only sink. External pairs persist in the
+  hidden `ports` text parameter with stable ids; each pair has the same SDT type
+  on its input and output. Scalar has one component, Vector2/3/4 has two/three/
+  four, Color has normalized RGBA components, and Matrix has 16 row-major
+  components. For every component the container injects the scalar through
+  `Input`, evaluates its member Math subgraph, reads `Output`, and repacks the
+  external value. Scalar carriers are forwarded through the container so
+  ADC -> Pure Function -> DAC remains audio-rate.
+  Only Math-category blocks join; Noise is Modulation because it depends on
+  implicit time. All boundary-crossing links except container input/output links
+  are invalid, and `Graph::canConnect` rejects every internal or expanded-cycle
+  feedback. Dragging an SDT output or input onto the reserved target adds the
+  matching pair; right-clicking a pair input removes the pair and every outgoing
+  link from its output, while removing output links never removes the pair. The
+  reserved target is highlighted only while its port is hovered.
 - Sizes *inside* a block's live content (text, handles, strokes) are derived from
   the body rect through `visualFont`/`visualHandle`/`visualStroke`/`visualInset`,
   so they scale with the canvas zoom exactly like the block and never clip.

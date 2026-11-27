@@ -48,6 +48,10 @@ inline bool portTypeCompatible(PortType from, PortType to) {
     if (isScalarLikePort(from) && isScalarLikePort(to)) return true;
     if (to == PortType::Vec3 && from == PortType::Vec2) return true;
     if (to == PortType::Vec4 && (from == PortType::Vec2 || from == PortType::Vec3)) return true;
+    if ((to == PortType::Color && from == PortType::Vec4) ||
+        (to == PortType::Vec4 && from == PortType::Color)) {
+        return true;
+    }
     return false;
 }
 
