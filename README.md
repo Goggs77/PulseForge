@@ -208,6 +208,10 @@ The **Prefs** button (or `Ctrl+,`) opens a dialog with:
   the timeline and the preview stay greyed out ("Loading audio...") until the
   clip is ready. Dropping another file abandons the old decode without waiting
   for it. Turn it off to load inline instead.
+- **Live audio routing** - Source/Processed/Silent routing and ADC/DAC topology
+  changes are reclassified while transport runs. Rewiring between ADC and DAC
+  restarts only the monitor source needed by the new route and resumes at the
+  current playhead; stopping playback is not required.
 - **Editor frame cap** - 0 to 240 fps, 60 by default. The editor redraws itself
   every frame (it is immediate mode), so this is the knob that decides how much
   CPU and GPU it may spend; 0 lets it run as fast as its work allows.
@@ -238,6 +242,11 @@ opened.
   **Alt** while dragging for the unsnapped value. Typed values always bypass the
   detents. Logarithmic frequency sliders snap in their log-scaled position
   rather than in raw Hz.
+- **Knobs** are compact rotary controls with a title above the dial and an exact
+  value box below it. Drag vertically on the dial to change the value: up
+  increases and down decreases. The pointer is hidden during the drag, other
+  controls stay inactive, and releasing restores the pointer at its original
+  position. Double-click a knob to restore its block default.
 - **Dragged blocks** align their edges and centres to nearby blocks, snap to
   consistent nearby spacing, and fall back to the 32-unit canvas grid when it
   is enabled. A block-derived snap disables the grid for the whole position so
@@ -393,14 +402,33 @@ frequency axis and pivot use the rate the filter last ran with, not the frame ra
 | Block | Inputs | Outputs | Notes |
 | --- | --- | --- | --- |
 | Spectrum | per preset (see below) | Image | Draws the analysis with a built-in shader effect or a migrated Geometry element. Every preset has its own ports and Inspector parameters; changing the preset rebuilds both and re-matches the input links by port name. Scale is quantised and feedback stays at the base resolution, so a modulating Scale does not reallocate the render/feedback targets every frame |
-| Shader | uPrev, ...derived | Image | Applies a `.glsl` file to the incoming image; the ports follow the uniforms the file uses (`uPrev`, `uInput2`, `uUser[0..7]`, `uColorA/B`, `uVector2/3/4`, `uMatrix`). Compile errors are reported on the block instead of silently falling back |
-| Blend | A, B, Opacity | Image | Cross fade, add, screen, multiply, difference, overlay, min, max. Opacity is how much of B is mixed in; a connected Scalar port overrides the slider |
+| Shader | declared by `@pf-port` metadata | Image | Applies a `.glsl` file to the incoming image. Its named, typed ports and Scalar ranges come from serialized comments; files without valid metadata use the executable uniforms as a legacy fallback. Compile errors are reported on the block |
+| Blend | A, B, Opacity | Image | Cross fade, add, screen, multiply, difference, standard overlay, min and max. Overlay is the default; Opacity blends towards B or the selected effect, and a connected Scalar port overrides the slider |
+| Morph Mask | Convex S, Scale, Smoothen S, Interpolation, Boundary thickness, Blur | Image | Generates a closed cubic point/tangent region with convexity, scale, tangent smoothness, adjustable interpolation resolution, three colours and post-blur. The Inspector edits anchors/tangent handles and uses compact knob grids for numeric controls; the region itself has no input port |
 | Post FX | Image, 8 scalars | Image | Bloom, chromatic aberration, vignette, grain, scanlines, feedback, saturation, hue |
 | Transform | Image, Matrix, Amount, Offset X/Y | Image | Applies a Matrix as a 2D affine transform: the top-left 2x2 is the linear part, rows 0/1 of the 3rd column are the translation (the 4th column of a 4x4 grid works too). Amount blends the matrix towards the identity and the pre-offset moves the image before the matrix acts, so a rotation or scale pivots anywhere; areas sampling outside the source fade to black |
 | Picture | Aspect, Width, Opacity | Image | Draws a picture file centred in the frame. `Raw` keeps the file's own pixel size, `Preserve height` / `Preserve width` fit the block's aspect ratio without distorting and `Stretch` forces the region. Aspect (width/height), Width (fraction of the frame) and Opacity are Scalar inputs as well as Inspector values. Stills (png, jpg, bmp, tga, psd, hdr, pnm, ...) load through raylib; gif/apng/webp are decoded frame by frame with ffmpeg and loop at the file's own rate, capped at 2048 px and 96 frames |
 | Textbox | Layer, Fg opacity, Bg opacity | Image | Draws text inside a region of the frame (X/Y/W/H as fractions) over the optional Layer image. The font is the editor's CrystalGUI font unless a .ttf/.otf is picked, and both the foreground and background colours carry their own opacity, each with a Scalar input |
 | Self Reference | - | Image | The editor's own window as an Image, trailing the graph by one frame to prevent feedback. Preview updates once per video frame; export updates the editor capture at up to 30 Hz so a large mirror cannot starve NVENC. During an export the dimmed progress overlay is deliberately left out of the capture. *Hyper resolution for export* (1..4) renders the whole editor at that multiple of the window size, so a Transform that zooms into the mirror keeps its detail; the preview never pays that extra pass |
 | Geometry | Layer, Scale, Rotation, X, Y | Image | Primitives only: circle, ring, polygon grid, sparks, orbit, text. Spectrum and waveform visuals live in the Spectrum block; old projects with those Geometry shapes migrate to the matching Spectrum elements on load, parameters included |
+
+**Morph Mask** stores up to 12 ordered anchors and one tangent vector per anchor.
+The Inspector shows the evaluated closed boundary plus draggable anchor/tangent
+handles and Add/Delete point actions. `Convex S` blends every anchor toward the
+geometry's filtered convex hull while preserving point count and leaving tangent
+vectors untouched. Near-duplicate vertices, short edges and collinear spurs are
+ignored, and the hull is resampled as a same-count ring so pinched shapes such as
+two lobes sharing a vertex stay convex. `Scale` then scales anchors and tangent
+vectors around the geometry or screen centre; `Smoothen S` scales tangent influence
+during the closed cubic interpolation, with zero producing straight segments.
+`Interpolation smoothness` selects 1 to 100 segments per anchor-to-anchor
+interpolation. The numeric morph, boundary-thickness and blur values have Scalar
+modulation ports; the region itself does not. Those numeric controls use compact
+knobs, with the four morph knobs arranged side by side. The rendered mask uses separate
+interior/exterior colours, an optional coloured boundary with pixel thickness,
+and a two-pass Gaussian blur. Self-intersecting borders are filled with even-odd
+coverage using a stencil-inversion parity mask, so crossing loops do not leave
+uncovered regions.
 
 ### Output
 
@@ -454,11 +482,39 @@ the groups themselves.
 ## Writing shaders
 
 The **Shader** block points at a `.glsl` file (the file picker in the inspector
-writes the path into the block) and applies it to the incoming image. Its input
-ports are **derived from the file**: only the uniforms the source actually uses
-get a port, so a shader that reads `uUser[0]`, `uUser[1]` and both colours shows
-exactly those four inputs next to `uPrev`. Changing the file (or pressing
-*Reload shaders*) rebuilds the ports; links are matched by uniform name.
+writes the path into the block) and applies it to the incoming image. A shader
+declares its public interface with serialized comments:
+
+```glsl
+// @pf-ports v1
+// @pf-port {"name":"Image","type":"image","binding":"uPrev"}
+// @pf-port {"name":"Audio analysis","type":"analysis","binding":"analysis"}
+// @pf-port {"name":"Zoom","type":"scalar","binding":"uUser[0]","min":0.25,"max":4,"default":1,"step":0.01}
+// @pf-port {"name":"Tint","type":"color","binding":"uColorA"}
+```
+
+The block uses those declarations in order for the graph port labels and the
+Inspector. Scalar ports become sliders with the specified `min`, `max`, optional
+`default` and `step`; colour ports use the existing colour picker and accept an
+optional `#RRGGBB` or `#RRGGBBAA` default. Image,
+Analysis, vector and matrix ports show their name and type without creating
+unused value controls. Supported types are `image`, `analysis`, `scalar`,
+`color`, `vec2`, `vec3`, `vec4` and `matrix`.
+
+`@pf-ports v1` marks the file as metadata-driven. A file may declare that marker
+with no port lines to expose no inputs. Files with no marker fall back to the
+old scanner, which discovers executable references to `uPrev`, `uInput2`,
+`uUser[0..7]`, `uColorA/B`, `uVector2/3/4`, `uMatrix`, analysis uniforms and
+`uBeat`. Malformed metadata also falls back to that scanner and reports a
+warning instead of breaking the block.
+
+Changing the file (or pressing *Reload shaders*) rebuilds the ports and their
+Inspector controls. Links are remapped by their stable `binding`, so changing a
+display name does not detach a cable. Shader feedback is enabled automatically
+when executable source references `uFeedback` or `pfFeedback`; there is no
+standalone feedback toggle. Project schema version 3 saves metadata-driven port
+indexes; older projects have their inferred Shader port indexes migrated to the
+new bindings before connections are loaded.
 
 If the file does **not** start with `#version`, the PulseForge preamble is
 prepended, so the body only needs a `main()` that writes `finalColor`.
@@ -469,8 +525,26 @@ Three ready-to-copy templates live in `assets/shaders`: `passthrough.glsl`
 through `uUser[0]`). Pick one in a Shader block and its `uUser[0]` port shows up
 for modulation.
 
+`assets/shaders/bitcrush.glsl` is a complete metadata-driven effect as well:
+it divides the incoming image into independently sampled cells. Pre-jitter moves
+the dry-image sample point inside each cell; post-jitter moves the resulting
+coloured cell in output space so cells can overlap or leave opaque gaps. It can
+freeze or animate both random patterns and cross-fades the crushed result over
+the dry image.
+
+`assets/shaders/modulo_counter.glsl` renders the segmented Modulo Counter ring
+as a standalone image. Its background, inactive/active colours, inner radius,
+thickness and circle-to-polygon morph are all configurable; modulus and current
+value remain Scalar modulation ports and are rounded before rendering.
+
 ```glsl
 // assets/shaders/my_effect.glsl
+// @pf-ports v1
+// @pf-port {"name":"Image","type":"image","binding":"uPrev"}
+// @pf-port {"name":"Audio analysis","type":"analysis","binding":"analysis"}
+// @pf-port {"name":"Drive","type":"scalar","binding":"uUser[0]","min":0,"max":1,"default":0.25}
+// @pf-port {"name":"Deep","type":"color","binding":"uColorA"}
+// @pf-port {"name":"Bright","type":"color","binding":"uColorB"}
 void main() {
     vec2 uv = pfUv();                       // (0,0) top-left, (1,1) bottom-right
     vec3 src = pfPrev(uv).rgb;              // upstream image
@@ -489,7 +563,7 @@ Available in the preamble:
 | Samplers | `uPrev`, `uInput2`, `uFeedback` (previous frame of this block), `uSpectrum`, `uWaveform`, `texture0` |
 | Timing | `uTime`, `uFrame`, `uDuration`, `uProgress` |
 | Audio | `uBass`, `uMid`, `uTreble`, `uLevel`, `uOnset`, `uBeat` |
-| User | `uUser[8]`, `uColorA`, `uColorB`, `uVector2`, `uVector3`, `uVector4`, `uMatrix` |
+| User | `uUser[8]`, `uColorA`, `uColorB`, `uColorC`, `uVector2`, `uVector3`, `uVector4`, `uMatrix` |
 | Helpers | `pfUv()`, `pfPrev()`, `pfInput2()`, `pfFeedback()`, `pfSpectrum()`, `pfSpectrumBand()`, `pfWave()`, `pfRotate()`, `pfHash()`, `pfNoise()`, `pfFbm()`, `pfHsv2Rgb()` |
 
 Shaders that declare `#version` themselves are compiled verbatim, which is the
@@ -720,7 +794,7 @@ cd build/bin
 ./PulseForge.exe --shot ui.png selftest_input.wav   # headless UI capture
 ```
 
-`pf_selftest` first generates, reloads and runs 45 isolated regression projects,
+`pf_selftest` first generates, reloads and runs 46 isolated regression projects,
 one defect per project. Their `.pforge` files and per-case profiling logs are
 kept in `build/regression_samples/projects/` and
 `build/regression_samples/logs/`; [the sample index](tests/REGRESSION_SAMPLES.md)

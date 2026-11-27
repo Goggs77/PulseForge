@@ -148,9 +148,9 @@ It covers decode -> analysis -> in-process rendering -> export -> probe, plus
 specific regressions: math/matrix blocks, project save/load round trip, project
 metadata, preference theme-palette dictionaries and old dark/light migration,
 normalized slider detents, block alignment/adjacency/grid snapping, stable
-cycle-aware Group ordering, text editing (caret, selection, clipboard), shader
-ports derived from a
-`.glsl` file and `shader.pass` migration, per-family encoder arguments and the
+cycle-aware Group ordering, text editing (caret, selection, clipboard), Shader
+metadata ports/names/types/Scalar ranges, legacy port fallback, malformed
+metadata fallback and `shader.pass` migration, per-family encoder arguments and the
 audio matching rules, legacy Audio Output migration, ADC/DAC conversion, and the
 exclusive Audio Output routing (processed, dry and silent exports, plus the
 dead-end ADC branch rate/publication, Ringbuffer seconds-vs-samples, deterministic
@@ -158,8 +158,8 @@ phase-offset modulation, Digital/Waveform meter and DAC -> Dynamics continuity
 cases,
 monitor's source/silent/processed decisions). The Math checks include Lerp/Clamp
 (port values versus Inspector fallbacks) and the Transform block's
-pass-through/zoom/translation, and the Shader check compiles the three bundled
-templates. Automation's Slice mode is checked numerically (holds the first/last
+pass-through/zoom/translation, and the Shader check compiles every bundled shader.
+Automation's Slice mode is checked numerically (holds the first/last
 value outside the window and mirrors when reversed), the easing matrix checks
 all family/mode ids and project round trips, the Loop check asserts the
 published normalized phase, and malformed hand-edited keys are normalized on
@@ -168,7 +168,12 @@ Ringbuffer Clean/Reset Phase, Modulo Counter wrap/normalization, the Filter
 impulse, Guard and Beat Pulse outputs, and state reset. Amount / VCA checks the
 dB gain range, cube-root blend and dry/wet amount; project schema version 2
 migrates version 1 linear gain, Amount above 1 and the retired Curve exponent.
-The Sorting check
+Schema version 3 stores metadata-driven Shader port indexes; version 1/2 Shader
+links are first mapped from legacy inferred ports to metadata bindings by stable
+binding name.
+An ADC/DAC rewire sample verifies the monitor route key changes when a
+passthrough bridge becomes a processed path and that the same-frame DAC window
+is invalidated by the compiled-region topology hash. The Sorting check
 covers the group's layered order (compacted depths, row rules), the member list
 parsing/formatting and a Sticky Note/Group project round trip. It also checks
 the Picture block (a BMP with a red top and blue bottom decodes the right way
@@ -197,9 +202,14 @@ retuning BPM x division does not break it - and the filter check asserts the
 response plot follows the audio rate inside an ADC -> DAC region and the frame
 rate outside one. The Automation curve check asserts the drag bounds a key is
 clamped to (the neighbouring key times, 0/1 at the ends, never an inverted
-range). The Blend check cross fades a white and a black Picture and asserts that
-a patched Opacity port overrides the Inspector value. When NVENC is usable it
-also renders a real GPU export.
+range). The Blend check renders a component-wise formula matrix for all eight
+modes, including both branches of Overlay, verifies Overlay is the default and
+asserts that a patched Opacity port overrides the Inspector value. The Morph Mask
+check round-trips its anchor/tangent region, verifies the default white/black/red
+star, convexity/scale/smoothness/interpolation semantics, modulation ports,
+collinear-spur/shared-vertex filtering, self-intersecting even-odd coverage and
+the two-pass blur. When NVENC is
+usable it also renders a real GPU export.
 
 It writes `selftest_output.mp4`, `selftest_project.pforge`,
 `selftest_legacy.pforge`, `selftest_legacy_audio.pforge`,
@@ -286,8 +296,9 @@ docs         rendering notes and the README overlay image
 - Ports: types are checked by `portTypeCompatible` (Vec2 widens to Vec3/Vec4 with
   zero fill). A node's effective ports are `Node::inputPorts()/outputPorts()`;
   blocks whose ports follow their configuration store them in
-  `Node::dynamicInputs` (the Shader block derives them from the uniforms its file
-  uses). Never index `def->inputs` directly - use the accessors.
+  `Node::dynamicInputs`. A `PortDesc::key` is a stable binding identity when the
+  visible `name` can be customised; link remapping compares keys before names.
+  Never index `def->inputs` directly - use the accessors.
 - `PortType::Trigger` is a distinct graph intent but a Scalar alias at runtime:
   `isScalarLikePort` must be used anywhere Scalar propagation, audio-rate region
   construction or conversion is decided. Trigger values are not clamped; the
@@ -307,6 +318,30 @@ docs         rendering notes and the README overlay image
   while an unconnected port falls back to the Inspector. `scalarOrParam` in
   `Registry.cpp` is the helper; keep both directions working so a block is
   usable with or without patch cables.
+- Blend mode indices are project data and must remain stable: Cross fade, Add,
+  Screen, Multiply, Difference, Overlay, Min, Max. Overlay is index 5 and the
+  default. It uses the standard conditional formula (`2AB` below 0.5, otherwise
+  `1 - 2(1-A)(1-B)`); Min and Max blend from A towards the selected effect by
+  Opacity rather than ignoring it.
+- Morph Mask's `ParamKind::Region` persists ordered anchor and tangent-vector
+  arrays. Morph order is fixed: each anchor blends toward the closest point on
+  the geometry's convex hull (point count preserved, tangents untouched),
+  geometry/screen-centred scale (tangents scale too), then cubic tangent
+  influence controlled by smoothness. `interpolation` selects 1..100 tessellation
+  segments per anchor pair. Tessellation happens in `core/MorphMask`; the renderer
+  rasterises the triangle fan into a stencil-backed coverage mask with stencil
+  inversion parity, composites interior/exterior colours from it, draws boundary
+  strokes, then optionally runs horizontal and vertical Gaussian blur passes. The
+  parity pass is required for self-intersecting borders; ear-clipped fill silently
+  misses loop regions.
+  Scalar ports
+  expose Convex S, Scale, Smoothen S, Interpolation, Boundary thickness and Blur;
+  never expose the stored region itself as a modulation port. Do not move
+  region/tangent data into transient Node fields or let convexification alter the
+  tangent vectors. Convex hull filtering uses scale-relative duplicate, short-edge
+  and near-collinear tolerances; targets are resampled as a same-count ring along
+  the filtered hull so spike spurs and lobes sharing a vertex cannot leave the
+  convex result pinched or non-convex.
 - Amount / VCA is a dry/wet processor, not two gain stages. Amount is clamped
   to 0..1 and mixes the untouched input with the wet chain. Wet processing is
   dB gain (`-96 dB` = mute, maximum `+36 dB`; connected Gain adds 24 dB per
@@ -410,6 +445,11 @@ docs         rendering notes and the README overlay image
   `kPaletteScrollFriction`, and stops it at the bounds. Direct scrollbar drag
   clears that velocity and keeps the existing immediate pointer tracking. Other
   button groups keep their own fixed layout for now.
+- New blocks use `core/GraphPlacement.h` to place their real node bounds near
+  the visible canvas centre. The helper converts screen pan to world offset
+  through the current zoom and clamps the block inside the viewport (or centres
+  it when extreme zoom makes it larger than the viewport); spawning must never
+  treat pan pixels as world units directly.
 - Canvas block dragging uses `core/Snapping`: edge/centre alignment and
   gap-based nearby adjacency are always tried first. If either axis gets a
   block-derived snap, grid snapping is disabled on both axes for that frame;
@@ -422,6 +462,21 @@ docs         rendering notes and the README overlay image
   `Param::snapPercent` and `snapSliderFraction`. Existing absolute `step` values
   become equivalent percentage grids in `makeParam`; logarithmic sliders use
   their log position. Alt bypasses the detent and typed entry never snaps.
+- `ui::knob` is the compact rotary editor used by Morph Mask and every
+  `ParamKind::Float` in the Math and DSP Inspector categories. The title is
+  above the dial and an exact `floatField` sits below it. Press-drag accumulates
+  vertical mouse motion into normalized value position (up increases, down
+  decreases), hides the cursor, and makes `inputBlocked()` true so no other
+  component can react. Releasing restores the cursor to the press position.
+  Double-click resets to the block definition's default. Keep logarithmic
+  mapping, step/snap behavior and modulation-following display consistent with
+  `ui::slider`; use `knobDragging` rather than `sliderDragging`. The generic
+  Inspector groups consecutive float parameters from the same parameter group
+  into four columns when space permits, otherwise two or one; enums, switches,
+  integer steppers and other parameter kinds keep their existing controls. An
+  optional knob unit is appended to the resting value only; entering edit mode
+  shows the numeric buffer without the unit. Plain Math/DSP Gain knobs are
+  linear multipliers (`x`); Dynamics pre/post-gain knobs use `dB`.
 - Parameters are `ParamKind` values with an optional `logarithmic` flag (used for
   the Frequency Band and Signal Filter Hz sliders) and an optional
   `valueFormat` for the readout (`"%.0f Hz"`, `"%.2f Hz"`); an empty
@@ -476,6 +531,13 @@ docs         rendering notes and the README overlay image
   Ringbuffer contents/phase, Meter history and Modulo Counter state. Exporter
   audio/video passes call that reset, and the Preferences action uses the same
   path so preview, export and manual reset cannot disagree.
+- `Exporter::audioRouteIdentity` is the live-monitor invalidation key. It must
+  include the `AudioRoute` classification as well as the terminal source,
+  because rewiring between ADC and DAC can switch Source and Processed while the
+  Audio Output and DAC ids remain unchanged. Separately,
+  `evaluateAudioRegion` hashes the compiled region's node parameters, port
+  schemas, links and processing order into the DAC window key; ADC source
+  identity alone is insufficient and causes stale same-frame buffers.
 - UI text goes through the atlas helpers: `ui::drawText`, `drawTextClipped`,
   `drawTextWrapped`/`textWrappedHeight`. Do not use CrystalGUI's
   `CguiDrawTextPro`; it renders thin strokes and wraps with a guessed line count.
@@ -548,15 +610,25 @@ docs         rendering notes and the README overlay image
   the graph immediately - only the clip waits.
 - Audio and Analysis are explicit data dependencies. Blocks must read
   `in[port]`, not fall back to `ctx.audio`, `ctx.analysis`, global feature
-  uniforms, or a previously uploaded analysis texture. Shader source discovery
-  ignores comments and quoted literals, recognizes spaced `uUser [ n ]`, and
-  exposes `Analysis` whenever audio helper uniforms are executable and `Beat`
-  for `uBeat`; each Shader pass binds textures/scalars from its own Analysis and
-  Beat ports.
+  uniforms, or a previously uploaded analysis texture. Shader files use
+  `// @pf-ports v1` plus one JSON `// @pf-port` line per public input. Metadata is
+  authoritative in declaration order and supplies the visible name, port type,
+  stable binding and (for Scalars) required `min`/`max` plus optional
+  `default`/`step`. Colour ports accept optional `#RRGGBB`/`#RRGGBBAA`
+  defaults. Missing metadata uses the legacy source scanner; malformed
+  metadata logs a warning and also falls back. The scanner ignores comments and
+  quoted literals and recognizes spaced `uUser [ n ]`. Shader ports and controls
+  are rebuilt from metadata, and unconnected Scalar/colour values are serialized
+  as normal node parameters.
 - `AnalysisData::coversTime` is the single validity check for a connected
   analysis. A window's valid span is `[originTime, originTime + duration)`;
   comparing a playhead directly to `duration` breaks every live FFT window whose
   origin is later in the clip and freezes processed Spectrum displays.
+- The timeline audio overview maps each column through
+  `Project::audioOverviewBucketAt`, using the same trim start as playback. A
+  manual project duration shorter than the clip therefore zooms into the start
+  of the waveform, while a longer duration leaves a flat post-audio tail;
+  never stretch all overview buckets across the full timeline unconditionally.
 - The Audio-rate planner builds independent components from Scalar-connected
   ADC/DAC nodes. Components can run at different rates, while one component that
   actually merges different sample-rate sources is an error.
@@ -704,8 +776,20 @@ docs         rendering notes and the README overlay image
   scale pivot anywhere. The inverse mapping in the `transform` builtin and the
   README table describe the same layout - change both together.
 - `assets/shaders` ships copy-me templates (`passthrough.glsl`, `scale.glsl`,
-  `rotation.glsl`) beside the preset shaders; the selftest compiles all three
-  through the Shader block, so a preamble change that breaks them fails fast.
+  `rotation.glsl`) beside the preset shaders and `bitcrush.glsl`, which
+  demonstrates separate pre-jitter cell sampling and post-jitter placement,
+  overlap ordering with opaque gaps, freeze/live randomness and wet/dry mixing.
+  `modulo_counter.glsl` mirrors the counter ring with three colour controls,
+  configurable annulus geometry, circle/polygon morphing and rounded Scalar
+  modulus/value ports.
+  Every bundled file declares its public interface with
+  `@pf-port` comments; the selftest compiles all of them through the Shader block
+  and checks their metadata. The Shader Inspector shows
+  only the file selector, reload action and declared ports: Scalar/colour ports
+  get value controls, other types get a name/type row. `scale` and feedback are
+  internal state, not visible parameters; feedback turns on automatically when
+  executable source references `uFeedback` or `pfFeedback`. Links remap by stable
+  binding, so editing a display name does not break a saved cable.
 - The **Picture** and **Textbox** blocks keep their GPU resources in the
   Renderer, not in core: `Renderer::picture` caches one texture per frame per
   block id (reloaded when the path changes, unloaded in `shutdown`), and
